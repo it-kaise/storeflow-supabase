@@ -906,8 +906,25 @@ function isSupersededReq(req, allRequests) {
 // ── ฟังก์ชันกลางสำหรับสถานะคืน/เคลม NG (ใช้ร่วมกันหลายที่ ให้ผลตรงกันเสมอ) ──
 function ngUnits(r) { return ["kgs", "coil", "pcs", "m"].filter(u => (r[u] || 0) > 0); }
 function ngReps(r) { return (r.replacements && r.replacements.length) ? r.replacements : (r.replaceLotNo ? [{ lotNo: r.replaceLotNo, kgs: r.kgs, pcs: r.pcs, coil: r.coil, m: r.m, date: r.replaceDate, by: r.replaceBy }] : []); }
-function ngReceived(r) { const s = { kgs: 0, pcs: 0, coil: 0, m: 0 }; ngReps(r).forEach(x => { s.kgs += parseFloat(x.kgs) || 0; s.pcs += parseFloat(x.pcs) || 0; s.coil += parseFloat(x.coil) || 0; s.m += parseFloat(x.m) || 0; }); return s; }
-function ngStatus(r) { const u = ngUnits(r), rc = ngReceived(r); if (u.every(k => rc[k] <= 0.001)) return "open"; return u.every(k => rc[k] >= (r[k] || 0) - 0.05) ? "replaced" : "partial"; }
+// ใบลดหนี้ (credit note) จาก maker = ปิดยอดเคลมได้เหมือนรับของทดแทน แต่ไม่มีของกลับเข้าคลัง
+// (ของถูกตัดออกจากคลังไปแล้วตั้งแต่ตอนกดคืน NG)
+function ngCredits(r) { return (r && Array.isArray(r.credits)) ? r.credits : []; }
+function ngReceived(r) { const s = { kgs: 0, pcs: 0, coil: 0, m: 0 }; ngReps(r).concat(ngCredits(r)).forEach(x => { s.kgs += parseFloat(x.kgs) || 0; s.pcs += parseFloat(x.pcs) || 0; s.coil += parseFloat(x.coil) || 0; s.m += parseFloat(x.m) || 0; }); return s; }
+// หน่วยที่ใช้ตัดสินว่า "รับทดแทนครบ" — ยึดหน่วยนับหลักเท่านั้น (coil > เส้น > เมตร > กิโล)
+// ทองแดง 1 ลอต = 1 coil น้ำหนักแต่ละม้วนไม่เท่ากัน: ได้ม้วนแลกครบแล้ว = ครบ แม้กิโลจะมาก/น้อยกว่าม้วนเดิม
+// (เดิมเทียบกิโลด้วย ทำให้ขึ้น "ค้างอีก 10.7 KGS" ตลอดไป ทั้งที่ไม่มีอะไรจะมาแลกแล้ว)
+function ngMainUnits(r) { const u = ngUnits(r); for (const k of ["coil", "pcs", "m"]) if (u.indexOf(k) >= 0) return [k]; return u; }
+// ใบคืน/เคลม NG ใบนี้ "นับเป็นของออกจากลอต" หรือไม่ — ใช้ร่วมกันทุกหน้าที่เทียบ รับ − ออก = คงเหลือ
+// (กล่องสรุปลอต / ตรวจสุขภาพข้อมูล / สรุปสิ้นเดือน) ห้ามเขียนเงื่อนไขแยกกันเอง
+//  - invoiceIn = ของคืนเข้าลอตเดิมแล้ว -> ไม่นับ
+//  - ลอตถูกแก้ยอดรับเป็นว่าง/0 ทุกหน่วย (ตัดใบรับที่ไม่มี Invoice ออก) -> ไม่มีของเข้า ก็ต้องไม่มีของออก
+//    ไม่งั้นยอดยกมาจะบวกเกินเท่ากับที่คืน (CU Ø8.0x0.8xLWC OL: สิ้น ต.ค. ขึ้น 4 coil / 351.00 แทนที่จะเป็น 2 / 108.30)
+function ngCountsAsOut(r, matLots) {
+    if (!r || r.invoiceIn) return false;
+    const rows = (matLots || []).filter(l => normLot(l.lotNo) === normLot(r.lotNo));
+    return !(rows.length && rows.every(l => ["pcs", "coil", "kgs", "m"].every(u => !(Number(l[u]) > 0))));
+}
+function ngStatus(r) { if (r && r.invoiceIn) return "replaced"; const u = ngMainUnits(r), rc = ngReceived(r); if (u.every(k => rc[k] <= 0.001)) return "open"; return u.every(k => rc[k] >= (r[k] || 0) - 0.05) ? "replaced" : "partial"; }
 
 // แปลงข้อมูล Request จาก DB เป็น App
 function reqFromDb(db) {
@@ -1240,7 +1257,8 @@ function FGrid({ children, cols = 3, tpl }) { return React.createElement("div", 
 function SecTitle({ children }) { return React.createElement("div", { style: { fontSize: 11, fontWeight: 700, color: C.tx2, textTransform: "uppercase", letterSpacing: .5, margin: "14px 0 8px", display: "flex", alignItems: "center", gap: 8 } },
     children,
     React.createElement("div", { style: { flex: 1, height: 1, background: C.brd } })); }
-function Tag({ children, color, bg, brd }) { return React.createElement("span", { style: { display: "inline-flex", alignItems: "center", padding: "2px 8px", borderRadius: 4, fontSize: 11, fontWeight: 600, color: color || C.tx2, background: bg || "rgba(0,0,0,.04)", border: `1px solid ${brd || C.brd}`, whiteSpace: "nowrap" } }, children); }
+// wrap = ข้อความยาวให้ขึ้นบรรทัดใหม่ในป้าย (อ่านครบเสมอ) — ไม่ใส่ = บรรทัดเดียวแบบเดิม
+function Tag({ children, color, bg, brd, wrap }) { return React.createElement("span", { style: { display: "inline-flex", alignItems: "center", padding: "2px 8px", borderRadius: 4, fontSize: 11, fontWeight: 600, color: color || C.tx2, background: bg || "rgba(0,0,0,.04)", border: `1px solid ${brd || C.brd}`, ...(wrap ? { whiteSpace: "normal", overflowWrap: "anywhere", lineHeight: 1.35 } : { whiteSpace: "nowrap" }) } }, children); }
 function Modal({ open, onClose, title, sub, icon = "📋", children, footer, width = 700 }) {
     if (!open)
         return null;
@@ -1267,7 +1285,7 @@ function Toasts({ list }) {
 // ════════════════════════════════════════════════════════════
 // LOT DETAIL MODAL
 // ════════════════════════════════════════════════════════════
-function LotDetailModal({ open, onClose, mat, lots, setLots, master, onNG, logAudit, lotPriceMap, onSaveLotPrice, onSyncRecv, recvHist, issueHist }) {
+function LotDetailModal({ open, onClose, mat, lots, setLots, master, onNG, logAudit, lotPriceMap, onSaveLotPrice, onSyncRecv, recvHist, issueHist, ngReturns }) {
     const [editIdx, setEditIdx] = React.useState(null);
     const [editForm, setEditForm] = React.useState({});
     if (!open || !mat)
@@ -1393,21 +1411,26 @@ function LotDetailModal({ open, onClose, mat, lots, setLots, master, onNG, logAu
                                 const sameRows = ml.filter(l2 => normLot(l2.lotNo) === normLot(lot.lotNo));
                                 const multi = sameRows.length > 1;
                                 const firstIdx = ml.findIndex(l2 => normLot(l2.lotNo) === normLot(lot.lotNo));
+                                // คืน/เคลม NG มีใบรองรับ = ของออกที่อธิบายได้ ไม่ใช่ของหาย (จับด้วย material + เลข Lot เสมอ)
+                                // เดิมไม่นับ ทำให้ทุกลอตที่คืน NG ขึ้นเหลือง "ไม่สอดคล้องกับเอกสาร" (SUS304 Ø38.1 / Ø44.5 30/11/2026)
+                                const ngs = (ngReturns || []).filter(r => r && r.matId === mat.id && normLot(r.lotNo) === normLot(lot.lotNo) && ngCountsAsOut(r, ml))
+                                    .sort((a, b) => String(a.date).localeCompare(String(b.date)));
                                 const rows2 = uCols.map(c => {
                                     const rc = sameRows.reduce((s, l2) => s + (Number(l2[c[0]]) || 0), 0);
                                     const rm = sameRows.reduce((s, l2) => s + (Number(l2["rem_" + c[0]]) || 0), 0);
                                     const us = mv.reduce((s, r) => s + (Number(r[c[0]]) || 0), 0);
-                                    return { f: c[0], u: c[1], d: c[2], rc: rc, us: us, rm: rm,
-                                        should: Math.round((rc - us) * 100) / 100,
-                                        gap: Math.round((rc - us - rm) * 100) / 100 };
-                                }).filter(x => x.rc > 0 || x.us > 0 || x.rm > 0);
+                                    const ng = ngs.reduce((s, r) => s + (Number(r[c[0]]) || 0), 0);
+                                    return { f: c[0], u: c[1], d: c[2], rc: rc, us: us, ng: ng, rm: rm,
+                                        should: Math.round((rc - us - ng) * 100) / 100,
+                                        gap: Math.round((rc - us - ng - rm) * 100) / 100 };
+                                }).filter(x => x.rc > 0 || x.us > 0 || x.ng > 0 || x.rm > 0);
                                 const bad = rows2.some(x => Math.abs(x.gap) >= (x.f === "kgs" ? 1 : 0.6));
                                 // ลอตที่ยังไม่เคยเบิกและของอยู่ครบ = ไม่มีอะไรต้องรายงาน ไม่ต้องขึ้นกล่องให้รก
-                                if (!mv.length && !bad) return null;
+                                if (!mv.length && !ngs.length && !bad) return null;
                                 // เลข Lot ซ้ำหลายแถว สรุปรวมแค่แถวแรก แถวที่เหลือไม่ต้องขึ้นอะไร
                                 if (multi && i !== firstIdx) return null;
-                                const col = bad ? "#bf8700" : (mv.length ? "#cf222e" : "#57606a");
-                                const bg = bad ? "rgba(210,153,34,.10)" : (mv.length ? "rgba(207,34,46,.06)" : "rgba(140,149,159,.10)");
+                                const col = bad ? "#bf8700" : ((mv.length || ngs.length) ? "#cf222e" : "#57606a");
+                                const bg = bad ? "rgba(210,153,34,.10)" : ((mv.length || ngs.length) ? "rgba(207,34,46,.06)" : "rgba(140,149,159,.10)");
                                 const cell = (v, b, cl) => React.createElement("td", { style: { padding: "3px 12px 3px 0", textAlign: "right", fontFamily: "monospace", fontSize: 12.5, fontWeight: b ? 800 : 600, color: cl || "#1f2328", whiteSpace: "nowrap" } }, v);
                                 const lbl = (t, cl) => React.createElement("td", { style: { padding: "3px 10px 3px 0", fontSize: 12, color: cl || "#57606a", whiteSpace: "nowrap" } }, t);
                                 return React.createElement("tr", { key: "mv-" + i },
@@ -1416,7 +1439,7 @@ function LotDetailModal({ open, onClose, mat, lots, setLots, master, onNG, logAu
                                         React.createElement("div", { style: { background: bg, borderLeft: "4px solid " + col, borderRadius: 7, padding: "9px 13px" } },
                                             React.createElement("div", { style: { fontSize: 13, fontWeight: 800, color: col, marginBottom: 6 } },
                                                 bad ? "⚠️ ยอดลอตนี้ไม่สอดคล้องกับเอกสาร"
-                                                    : mv.length ? "✓ ยอดลอตนี้ตรงกับเอกสารทุกใบ"
+                                                    : (mv.length || ngs.length) ? "✓ ยอดลอตนี้ตรงกับเอกสารทุกใบ"
                                                     : "ลอตนี้ไม่มีประวัติการจ่ายในระบบ",
                                                 multi ? React.createElement("span", { style: { fontWeight: 600, fontSize: 11.5, marginLeft: 8, color: "#57606a" } },
                                                     "(เลข Lot นี้รับเข้า " + sameRows.length + " ครั้ง — สรุปรวมทุกครั้งแล้ว)") : null),
@@ -1425,6 +1448,8 @@ function LotDetailModal({ open, onClose, mat, lots, setLots, master, onNG, logAu
                                                     React.createElement("tr", null, lbl("รับเข้า"), ...rows2.map(x => cell(fmtQty(x.rc, x.d) + " " + x.u))),
                                                     React.createElement("tr", null, lbl("จ่ายออกตามใบเบิก", mv.length ? "#cf222e" : null),
                                                         ...rows2.map(x => cell("− " + fmtQty(x.us, x.d) + " " + x.u, 0, mv.length ? "#cf222e" : null))),
+                                                    ngs.length ? React.createElement("tr", null, lbl("คืน/เคลม NG", "#9a6700"),
+                                                        ...rows2.map(x => cell("− " + fmtQty(x.ng, x.d) + " " + x.u, 0, "#9a6700"))) : null,
                                                     React.createElement("tr", { style: { borderTop: "1px solid rgba(0,0,0,.18)" } },
                                                         lbl("ควรเหลือ"), ...rows2.map(x => cell(fmtQty(x.should, x.d) + " " + x.u, 1))),
                                                     React.createElement("tr", null, lbl("ระบบขึ้นจริง"),
@@ -1432,7 +1457,16 @@ function LotDetailModal({ open, onClose, mat, lots, setLots, master, onNG, logAu
                                                     bad ? React.createElement("tr", null, lbl("ส่วนต่างที่หาย", "#bf8700"),
                                                         ...rows2.map(x => cell(x.gap ? fmtQty(x.gap, x.d) + " " + x.u : "-", 1, "#bf8700"))) : null)),
                                             bad ? React.createElement("div", { style: { fontSize: 11.5, color: "#7d4e00", fontWeight: 600, marginBottom: mv.length ? 8 : 0 } },
-                                                "ส่วนต่างนี้ออกจากคลังไปโดยไม่มีใบเบิก — เคยปรับยอดคงเหลือด้วยมือ ตรวจย้อนกลับไม่ได้") : null,
+                                                "ส่วนต่างนี้ไม่มีทั้งใบเบิกและใบคืน NG รองรับ — อาจเคยปรับยอดคงเหลือด้วยมือ") : null,
+                                            ngs.length ? React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 6, marginBottom: mv.length ? 6 : 0 } },
+                                                ngs.map((r, j) => React.createElement("span", { key: "ng" + j,
+                                                    style: { display: "inline-flex", alignItems: "center", gap: 6, background: "#fff", border: "1px solid rgba(154,103,0,.4)", borderRadius: 14, padding: "3px 11px", fontSize: 12, whiteSpace: "nowrap" } },
+                                                    React.createElement("span", { style: { color: "#57606a", fontFamily: "monospace" } }, fmtDate(r.date)),
+                                                    React.createElement("span", { style: { color: "#9a6700", fontWeight: 700 } }, "🔄 คืน/เคลม"),
+                                                    React.createElement("span", { style: { fontWeight: 800, fontFamily: "monospace" } },
+                                                        uCols.map(c => (Number(r[c[0]]) || 0) > 0 ? fmtQty(r[c[0]], c[2]) + " " + c[1] : null).filter(Boolean).join(" / ")),
+                                                    (() => { const t = ngCredits(r).map(c => "ลดหนี้ " + (c.cnNo || "-")).concat(ngReps(r).map(x => "แลกเป็น lot " + x.lotNo)).join(", ");
+                                                        return t ? React.createElement("span", { style: { color: "#8250df", fontWeight: 700, fontSize: 11 } }, t) : null; })()))) : null,
                                             mv.length ? React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 6 } },
                                                 mv.map((r, j) => React.createElement("span", { key: j,
                                                     style: { display: "inline-flex", alignItems: "center", gap: 6, background: "#fff", border: "1px solid rgba(207,34,46,.3)", borderRadius: 14, padding: "3px 11px", fontSize: 12, whiteSpace: "nowrap" } },
@@ -1512,7 +1546,7 @@ function exportXLSX(sheets, filename) {
             // ACC ต้องการทศนิยม 2 ตำแหน่งเสมอ (145.3 ต้องเป็น 145.30) → ใส่ number format ให้คอลัมน์น้ำหนัก/เมตร/ราคา
             // dec2:false = ชีตวัสดุสิ้นเปลือง ที่ต้องการเลขกลม ไม่มีทศนิยม
             if (dec2 !== false) {
-                const isDec = headers.map(h => /kgs|กิโล|น้ำหนัก|ราคา|มูลค่า|ต้นทุน|กก\.|เมตร|^m$/i.test(String(h == null ? "" : h).trim()));
+                const isDec = headers.map(h => /kgs|กิโล|น้ำหนัก|ราคา|มูลค่า|ต้นทุน|กก\.|เมตร|^m$|\(m\)/i.test(String(h == null ? "" : h).trim()));
                 const rg = XLSX.utils.decode_range(ws["!ref"]);
                 for (let R = 1; R <= rg.e.r; R++) {
                     for (let Cc = 0; Cc <= rg.e.c; Cc++) {
@@ -1866,6 +1900,80 @@ function StoreFlow() {
         logAudit("NG", "ลบงานทดแทน", `${rec.name} · lot ทดแทน ${rep.lotNo} (เอาออกจากสต๊อก) · เคลม lot เดิม ${rec.lotNo}`);
         toast(`🗑️ ลบงานทดแทน lot ${rep.lotNo} + เอาออกจากสต๊อกแล้ว`, "warn");
     }
+    // ── ของมาก่อน Invoice: พักไว้ที่หน้าคืน/เคลม แล้ว Invoice มาเดือนถัดไป ──
+    // ของชิ้นเดิมอยู่ที่เราแล้ว จึงไม่สร้าง lot ใหม่ แต่ "ย้ายวันรับ" ของใบรับเดิมไปเป็นวันที่ตาม Invoice
+    // + ใส่เลข Invoice/PO + คืนยอดเข้าลอตเดิม -> เดือนที่ของมาก่อนไม่มีทั้งรับและออก (ใบนี้ไม่ถูกนับเป็นยอดออกอีก)
+    // เดือนของ Invoice มียอดรับครั้งเดียว ตรงกับบัญชี
+    async function ngInvoiceArrived(rec, f) {
+        const inv = String(f.inv || "").trim(), po = String(f.po || "").trim(), nd = f.date;
+        if (!inv) { toast("กรุณากรอกเลขที่ Invoice", "err"); return false; }
+        if (!nd) { toast("กรุณาเลือกวันที่รับตาม Invoice", "err"); return false; }
+        const mat = (materials || []).find(m => m.id === rec.matId);
+        if (!mat) { window.alert("❌ ไม่พบ material ของใบนี้ในคลัง"); return false; }
+        const matName = mat.name + " " + mat.size;
+        const cands = (lots[mat.id] || []).filter(l => l.lotNo === rec.lotNo);
+        if (cands.length !== 1) { window.alert("❌ ทำไม่ได้ — Lot " + rec.lotNo + " ของ " + mat.size + " มี " + cands.length + " แถวในคลัง (ต้องมี 1 แถว)\nแจ้งผู้ดูแลระบบ"); return false; }
+        const lot = cands[0];
+        if (nd < String(lot.date || "")) { toast("วันที่ตาม Invoice ต้องไม่ก่อนวันที่ของเข้ามา (" + fmtDate(lot.date) + ")", "err"); return false; }
+        // ต้องพักไว้ "ทั้งลอต" และยังไม่มีการเบิก — ไม่งั้นการย้ายวันรับจะทำให้เดือนเดิมติดลบ
+        const us = ["kgs", "pcs", "coil", "m"].filter(u => (rec[u] || 0) > 0);
+        const whole = us.every(u => Math.abs((Number(lot[u]) || 0) - (Number(rec[u]) || 0)) < 0.005)
+            && us.every(u => (Number(lot["rem_" + u]) || 0) < 0.005);
+        const used = (issueHist || []).some(h => h.lotNo === rec.lotNo && h.name === matName);
+        if (!whole || used) { window.alert("❌ ใช้ปุ่มนี้ไม่ได้กับใบนี้\n\nปุ่ม 'Invoice มาแล้ว' ใช้ได้เฉพาะลอตที่พักไว้ทั้งลอต และยังไม่เคยมีการเบิก\n(ลอตนี้ " + (used ? "มีประวัติเบิกแล้ว" : "จำนวนที่พักไม่เท่ากับทั้งลอต") + ")"); return false; }
+        const lotId = await resolveLotDbId(mat.id, lot);
+        if (!lotId) { window.alert("❌ หาแถวของ Lot " + rec.lotNo + " ในฐานข้อมูลไม่เจอ — กด Ctrl+Shift+R แล้วทำใหม่ (ยังไม่มีอะไรเปลี่ยน)"); return false; }
+        // ใบรับเดิม: ต้องเจอแถวเดียวพอดี (ชื่อ + lot + วันที่ของเข้า)
+        const { data: rhRows, error: rhFindErr } = await sb.from('sf_recvhist').select('id,receive_date,inv,po').eq('material_name', matName).eq('lot_no', rec.lotNo).eq('receive_date', lot.date);
+        if (rhFindErr || !rhRows || rhRows.length !== 1) { window.alert("❌ หาใบรับเดิมของ Lot " + rec.lotNo + " วันที่ " + fmtDate(lot.date) + " ไม่เจอ (หรือเจอมากกว่า 1 ใบ) — แจ้งผู้ดูแลระบบ\n(ยังไม่มีอะไรเปลี่ยน)"); return false; }
+        const rh = rhRows[0];
+        const orig = { lotDate: lot.date, lotPo: lot.po || "", recvId: rh.id, recvDate: rh.receive_date, recvInv: rh.inv || "", recvPo: rh.po || "" };
+        // 1) ย้ายวันรับ + ใส่ Invoice/PO ในใบรับเดิม
+        const { error: e1 } = await sb.from('sf_recvhist').update({ receive_date: nd, inv: inv, po: po || rh.po || null }).eq('id', rh.id);
+        if (e1) { window.alert("❌ แก้ใบรับไม่สำเร็จ: " + e1.message + "\n(ยังไม่มีอะไรเปลี่ยน)"); return false; }
+        // 2) คืนยอดเข้าลอตเดิม + วันที่ลอต = วันที่ตาม Invoice
+        const lotUp = { lot_date: nd, po: po || lot.po || null };
+        us.forEach(u => { lotUp["rem_" + u] = Number(lot[u]) || 0; });
+        const ok2 = await updateLot(lotId, lotUp);
+        if (!ok2) {
+            await sb.from('sf_recvhist').update({ receive_date: orig.recvDate, inv: orig.recvInv || null, po: orig.recvPo || null }).eq('id', rh.id);
+            window.alert("❌ คืนยอดเข้าลอตไม่สำเร็จ — ย้อนใบรับกลับแล้ว ยังไม่มีอะไรเปลี่ยน ลองใหม่อีกครั้ง"); return false;
+        }
+        // 3) ปิดใบนี้ในหน้าคืน/เคลม
+        const invIn = { date: nd, inv: inv, po: po || lot.po || "", by: (currentUser && currentUser.name) || "-", at: new Date().toISOString(), orig: orig };
+        await saveNgReturns(ngReturns.map(r => r.id === rec.id ? { ...r, invoiceIn: invIn, status: "replaced" } : r));
+        setLots(ls => ({ ...ls, [mat.id]: (ls[mat.id] || []).map(l => l === lot ? { ...l, _dbId: lotId, date: nd, po: lotUp.po || "", ...Object.fromEntries(us.map(u => ["rem_" + u, Number(lot[u]) || 0])) } : l) }));
+        setRecvHist(h => h.map(x => (x._dbId === rh.id) ? { ...x, date: nd, inv: inv, po: po || x.po } : x));
+        logAudit("NG", "Invoice มาแล้ว (ของมาก่อน)", `${mat.name} ${(mat.size || "").replace(/^size:/i, "")} lot ${rec.lotNo} · ย้ายวันรับ ${orig.recvDate} → ${nd} · Invoice ${inv}${invIn.po ? " · PO " + invIn.po : ""} · คืนเข้าคลัง`);
+        toast(`📄 รับเข้าคลังตาม Invoice ${inv} แล้ว — lot ${rec.lotNo} วันที่ ${fmtDate(nd)}`);
+        return true;
+    }
+    // ยกเลิก (กดผิด) — ทำได้เฉพาะตอนลอตยังไม่ถูกเบิก
+    async function ngInvoiceUndo(rec) {
+        const ii = rec && rec.invoiceIn; if (!ii || !ii.orig) return;
+        const mat = (materials || []).find(m => m.id === rec.matId); if (!mat) return;
+        const matName = mat.name + " " + mat.size;
+        const cands = (lots[mat.id] || []).filter(l => l.lotNo === rec.lotNo);
+        const lot = cands.length === 1 ? cands[0] : null;
+        const us = ["kgs", "pcs", "coil", "m"].filter(u => (rec[u] || 0) > 0);
+        const used = (issueHist || []).some(h => h.lotNo === rec.lotNo && h.name === matName);
+        const full = lot && us.every(u => Math.abs((Number(lot["rem_" + u]) || 0) - (Number(lot[u]) || 0)) < 0.005);
+        if (!lot || used || !full) { window.alert("❌ ยกเลิกไม่ได้ — ลอตนี้ถูกเบิกไปแล้ว (หรือยอดไม่ครบลอต)"); return; }
+        if (!window.confirm("ยกเลิก 'Invoice มาแล้ว' ของ lot " + rec.lotNo + "?\nใบรับจะกลับไปวันที่ " + fmtDate(ii.orig.recvDate) + " และของจะถูกพักออกจากคลังเหมือนเดิม")) return;
+        const lotId = await resolveLotDbId(mat.id, lot);
+        if (!lotId) { window.alert("❌ หาแถวของ Lot ในฐานข้อมูลไม่เจอ — กด Ctrl+Shift+R แล้วทำใหม่"); return; }
+        const lotUp = { lot_date: ii.orig.lotDate, po: ii.orig.lotPo || null };
+        us.forEach(u => { lotUp["rem_" + u] = 0; });
+        if (!(await updateLot(lotId, lotUp))) { window.alert("❌ ยกเลิกไม่สำเร็จ (ยังไม่มีอะไรเปลี่ยน)"); return; }
+        const { error: e1 } = await sb.from('sf_recvhist').update({ receive_date: ii.orig.recvDate, inv: ii.orig.recvInv || null, po: ii.orig.recvPo || null }).eq('id', ii.orig.recvId);
+        if (e1) toast("⚠️ พักของออกแล้ว แต่ย้อนใบรับไม่สำเร็จ — แจ้งผู้ดูแล", "err");
+        const { invoiceIn, ...rest } = rec;
+        await saveNgReturns(ngReturns.map(r => r.id === rec.id ? { ...rest, status: ngStatus(rest) } : r));
+        setLots(ls => ({ ...ls, [mat.id]: (ls[mat.id] || []).map(l => l === lot ? { ...l, _dbId: lotId, date: ii.orig.lotDate, po: ii.orig.lotPo || "", ...Object.fromEntries(us.map(u => ["rem_" + u, 0])) } : l) }));
+        if (!e1) setRecvHist(h => h.map(x => (x._dbId === ii.orig.recvId) ? { ...x, date: ii.orig.recvDate, inv: ii.orig.recvInv || null, po: ii.orig.recvPo || x.po } : x));
+        logAudit("NG", "ยกเลิก Invoice มาแล้ว", `${mat.name} ${(mat.size || "").replace(/^size:/i, "")} lot ${rec.lotNo} · กลับไปพักไว้ (วันรับ ${ii.orig.recvDate})`);
+        toast("↩️ ยกเลิกแล้ว — lot " + rec.lotNo + " กลับไปพักไว้เหมือนเดิม", "warn");
+    }
     
     // ── โหลดข้อมูลจาก Supabase ตอน mount ──
     const { useEffect } = React;
@@ -2080,7 +2188,9 @@ function StoreFlow() {
         return () => clearInterval(iv);
     }, [isLoading, modal, lotDetailMat, historyModal]);
     // forms
-    const emptyRq = () => ({ date: new Date().toISOString().split("T")[0], dept: "CU1", requester: "", jo: "", forecast: "", customer: "", note: "",
+    // แผนกต้องเริ่มที่ว่าง ให้ผู้เบิกเลือกเองทุกครั้ง (submitReq บังคับเลือกอยู่แล้ว)
+    // เดิมตั้งไว้ "CU1" -> ใครลืมเปลี่ยน ใบจะเป็น CU1 เงียบ ๆ (REQ-2026-0304 / 0354 ของ New Project 30/11/2026)
+    const emptyRq = () => ({ date: new Date().toISOString().split("T")[0], dept: "", requester: "", jo: "", forecast: "", customer: "", note: "",
         mode: "raw",   // raw = เบิกวัตถุดิบ · supply = เบิกวัสดุสิ้นเปลือง (คนละชุดเลขที่ใบ)
         items: [{ type: "", maker: "", matId: "", qty: "", unit: "PCS", kgs: "", coil: "", customer: "" }] });
     const [rqForm, setRqForm] = useState(emptyRq());
@@ -3401,8 +3511,8 @@ function StoreFlow() {
                 page === "supplyrecv" && canEditStock && React.createElement(RecvPage, { form: rvForm, setForm: setRvForm, materials: supMats, master: supMaster, onSubmit: submitRecv, recvHist: recvHist, addMaker: (n, t) => addMaker(n, [t]), onAddLength: addLengthMat }),
                 page === "receive" && canEditStock && React.createElement(RecvPage, { form: rvForm, setForm: setRvForm, materials: rawMats, master: rawMaster, onSubmit: submitRecv, recvHist: recvHist, addMaker: (n, t) => addMaker(n, [t]), onAddLength: addLengthMat }),
                 page === "auditlog" && canEditSettings && React.createElement(AuditLogPage, { auditLog: auditLog }),
-                page === "healthcheck" && canEditSettings && React.createElement(HealthCheckPage, { materials: materials, lots: lots, issueHist: issueHist, requests: requests }),
-                page === "ngreturn" && canEditStock && React.createElement(NgReturnPage, { ngReturns: ngReturns, materials: materials, onSave: saveNgReturns, currentUser: currentUser, toast: toast, onReceive: receiveReplacementStock, onEditRep: editReplacementStock, onRemoveRep: removeReplacementStock }),
+                page === "healthcheck" && canEditSettings && React.createElement(HealthCheckPage, { materials: materials, lots: lots, issueHist: issueHist, requests: requests, ngReturns: ngReturns }),
+                page === "ngreturn" && canEditStock && React.createElement(NgReturnPage, { ngReturns: ngReturns, materials: materials, onSave: saveNgReturns, currentUser: currentUser, toast: toast, onReceive: receiveReplacementStock, onEditRep: editReplacementStock, onRemoveRep: removeReplacementStock, onInvoiceIn: ngInvoiceArrived, onInvoiceUndo: ngInvoiceUndo }),
                 page === "history" && React.createElement(HistPage, { issueHist: issueHist, setIssueHist: canEditStock ? setIssueHist : null, recvHist: recvHist, setRecvHist: canEditStock ? setRecvHist : null, lots: lots, setLots: setLots, materials: materials, ngReturns: ngReturns, saveNgReturns: saveNgReturns, toast: toast, logAudit: logAudit, lotPriceMap: lotPriceMap, onSaveLotPrice: canEditStock ? saveLotPrice : null, onSaveLotPricesBulk: canEditStock ? saveLotPricesBulk : null, dnMap: dnMap, onSaveDnBulk: canEditStock ? saveDnBulk : null, group: "raw" }),
                 (page === "monthend" || page === "supplymonthend") && canViewReports && React.createElement(MonthEndPage, { key: page, materials: materials, lots: lots, issueHist: issueHist, recvHist: recvHist, ngReturns: ngReturns, group: page === "supplymonthend" ? "supply" : "raw",
                     monthClose: monthClose, onCloseMonth: closeMonthSnap, onReopenMonth: reopenMonthSnap,
@@ -3655,7 +3765,7 @@ function StoreFlow() {
                 React.createElement("div", null, "1. ให้ฝ่ายจัดซื้อสั่งซื้อเพิ่ม แล้วรับเข้าคลัง → กลับมากดจ่ายอีกครั้ง"),
                 React.createElement("div", null, "2. ปิดหน้าต่างนี้ → ที่การ์ดใบเบิกจะมีปุ่ม \"แก้ไข\" (สร้างฉบับแก้ไข) และ \"ยกเลิก\" ให้เลือก ใบเบิกจะไม่ค้างในระบบ"))),
         React.createElement(HistoryModal, { open: !!historyModal, onClose: () => setHistoryModal(null), request: historyModal }),
-        React.createElement(LotDetailModal, { key: lotDetailMat ? lotDetailMat.id : "closed", open: !!lotDetailMat, onClose: () => setLotDetailMat(null), mat: lotDetailMat, lots: lots, setLots: canEditStock ? setLots : null, master: master, logAudit: logAudit, lotPriceMap: lotPriceMap, onSaveLotPrice: saveLotPrice, recvHist: recvHist, onSyncRecv: syncRecvFromLot, issueHist: issueHist, onNG: (m, l) => { setNgTarget({ mat: m, lot: l }); setNgForm({ kgs: l.rem_kgs != null && l.rem_kgs > 0 ? l.rem_kgs : "", pcs: l.rem_pcs != null && l.rem_pcs > 0 ? l.rem_pcs : "", coil: l.rem_coil != null && l.rem_coil > 0 ? l.rem_coil : "", reason: "", note: "" }); setLotDetailMat(null); setModal("ng"); } }),
+        React.createElement(LotDetailModal, { key: lotDetailMat ? lotDetailMat.id : "closed", open: !!lotDetailMat, onClose: () => setLotDetailMat(null), mat: lotDetailMat, lots: lots, setLots: canEditStock ? setLots : null, master: master, logAudit: logAudit, lotPriceMap: lotPriceMap, onSaveLotPrice: saveLotPrice, recvHist: recvHist, onSyncRecv: syncRecvFromLot, issueHist: issueHist, ngReturns: ngReturns, onNG: (m, l) => { setNgTarget({ mat: m, lot: l }); setNgForm({ kgs: l.rem_kgs != null && l.rem_kgs > 0 ? l.rem_kgs : "", pcs: l.rem_pcs != null && l.rem_pcs > 0 ? l.rem_pcs : "", coil: l.rem_coil != null && l.rem_coil > 0 ? l.rem_coil : "", reason: "", note: "" }); setLotDetailMat(null); setModal("ng"); } }),
         React.createElement(Modal, { open: modal === "ng" && !!ngTarget, onClose: () => { setModal(null); setNgTarget(null); }, icon: "🔄", width: 520, title: "คืน / เคลม NG วัตถุดิบ", footer: ngTarget && React.createElement(React.Fragment, null,
             React.createElement(Btn, { v: "ghost", onClick: () => { setModal(null); setNgTarget(null); } }, "ยกเลิก"),
             React.createElement(Btn, { v: "warn", onClick: () => doNgReturn(ngTarget.mat, ngTarget.lot, ngForm) }, "🔄 ยืนยันคืน NG + ตัดสต๊อก")) },
@@ -3868,8 +3978,12 @@ function AuditLogPage({ auditLog }) {
                             React.createElement("td", { style: { ...tdS, fontSize: 11.5, color: C.tx2 } }, e.detail),
                             React.createElement("td", { style: { ...tdS, fontSize: 11.5 } }, e.by))))))));
 }
-function NgReturnPage({ ngReturns, materials, onSave, currentUser, toast, onReceive, onEditRep, onRemoveRep }) {
+function NgReturnPage({ ngReturns, materials, onSave, currentUser, toast, onReceive, onEditRep, onRemoveRep, onInvoiceIn, onInvoiceUndo }) {
     const [filter, setFilter] = useState("all");
+    // ของมาก่อน Invoice -> Invoice มาแล้ว: รับเข้าคลังเป็นลอตเดิม ตามวันที่/เลข Invoice
+    const [invId, setInvId] = useState(null);
+    const [vf, setVf] = useState({ date: "", inv: "", po: "" });
+    const [invBusy, setInvBusy] = useState(false);
     const [linkId, setLinkId] = useState(null);
     const [lf, setLf] = useState({ lotNo: "", date: new Date().toISOString().slice(0, 10), kgs: "", pcs: "", coil: "", matId: "" });
     // ตัวเลือก "รับทดแทนเข้าเป็น" = material ชื่อ+Size เดียวกัน (ต่าง Temper/Maker ได้)
@@ -3885,8 +3999,14 @@ function NgReturnPage({ ngReturns, materials, onSave, currentUser, toast, onRece
     // แปลงเป็น array การรับทดแทน (รองรับข้อมูลเก่าที่เป็น replaceLotNo เดี่ยว)
     const repsOf = r => (r.replacements && r.replacements.length) ? r.replacements
         : (r.replaceLotNo ? [{ lotNo: r.replaceLotNo, kgs: r.kgs, pcs: r.pcs, coil: r.coil, m: r.m, date: r.replaceDate, by: r.replaceBy }] : []);
-    const receivedOf = r => { const s = { kgs: 0, pcs: 0, coil: 0, m: 0 }; repsOf(r).forEach(x => { s.kgs += parseFloat(x.kgs) || 0; s.pcs += parseFloat(x.pcs) || 0; s.coil += parseFloat(x.coil) || 0; s.m += parseFloat(x.m) || 0; }); return s; };
-    const statusOf = r => { const u = unitsOf(r), rc = receivedOf(r); if (u.every(k => rc[k] <= 0.001)) return "open"; return u.every(k => rc[k] >= (r[k] || 0) - 0.05) ? "replaced" : "partial"; };
+    // ใบลดหนี้ — ปิดยอดเคลมโดยไม่มีของกลับเข้าคลัง (maker ลดหนี้แทนการส่งของแลก)
+    const creditsOf = r => (r && Array.isArray(r.credits)) ? r.credits : [];
+    const [cnId, setCnId] = useState(null);
+    const [cf, setCf] = useState({ cnNo: "", date: new Date().toISOString().slice(0, 10), note: "" });
+    const receivedOf = r => { const s = { kgs: 0, pcs: 0, coil: 0, m: 0 }; repsOf(r).concat(creditsOf(r)).forEach(x => { s.kgs += parseFloat(x.kgs) || 0; s.pcs += parseFloat(x.pcs) || 0; s.coil += parseFloat(x.coil) || 0; s.m += parseFloat(x.m) || 0; }); return s; };
+    // ตัดสินครบ/ค้าง ด้วยหน่วยนับหลักเท่านั้น (coil > เส้น > เมตร > กิโล) — ม้วนแลกหนักไม่เท่าม้วนเดิมเป็นเรื่องปกติ
+    const mainUnitsOf = r => { const u = unitsOf(r); for (const k of ["coil", "pcs", "m"]) if (u.indexOf(k) >= 0) return [k]; return u; };
+    const statusOf = r => { if (r && r.invoiceIn) return "replaced"; const u = mainUnitsOf(r), rc = receivedOf(r); if (u.every(k => rc[k] <= 0.001)) return "open"; return u.every(k => rc[k] >= (r[k] || 0) - 0.05) ? "replaced" : "partial"; };
     const list = (ngReturns || []).filter(r => filter === "all" ? true : filter === "pending" ? statusOf(r) !== "replaced" : statusOf(r) === filter);
     const nOpen = (ngReturns || []).filter(r => statusOf(r) !== "replaced").length;
     function saveLink(rec) {
@@ -3907,6 +4027,43 @@ function NgReturnPage({ ngReturns, materials, onSave, currentUser, toast, onRece
         setLinkId(null);
         toast(`✅ บันทึกรับทดแทน lot ${rep.lotNo}`);
     }
+    // บันทึกใบลดหนี้ — ไม่แตะสต๊อก (ตัดไปแล้วตอนคืน NG) แค่ปิดยอดค้างของใบเคลม
+    function saveCredit(rec) {
+        const cnNo = String(cf.cnNo || "").trim();
+        if (!cnNo) { toast("กรุณากรอกเลขที่ใบลดหนี้", "err"); return; }
+        const rc = receivedOf(rec);
+        const q = {};
+        let any = false, over = false;
+        unitsOf(rec).forEach(u => {
+            const remain = Math.max(0, (rec[u] || 0) - rc[u]);
+            const v = cf[u] === "" || cf[u] == null ? remain : (parseFloat(cf[u]) || 0);
+            q[u] = Math.round(v * 1000) / 1000;
+            if (q[u] > 0) any = true;
+            if (v - remain > 0.05) over = true;
+        });
+        if (over) { toast("จำนวนลดหนี้มากกว่ายอดที่ค้างอยู่", "err"); return; }
+        if (!any) { toast("ไม่มียอดค้างให้ลดหนี้แล้ว", "err"); return; }
+        const cr = { cnNo: cnNo, date: cf.date, by: (currentUser && currentUser.name) || "-", note: String(cf.note || "").trim(),
+            kgs: q.kgs || null, pcs: q.pcs || null, coil: q.coil || null, m: q.m || null };
+        onSave((ngReturns || []).map(r => {
+            if (r.id !== rec.id) return r;
+            const nr = { ...r, credits: [...creditsOf(r), cr] };
+            nr.status = statusOf(nr);
+            return nr;
+        }));
+        setCnId(null);
+        toast("🧾 บันทึกใบลดหนี้ " + cnNo + " แล้ว — ปิดยอดเคลม (ไม่มีของเข้าคลัง)");
+    }
+    function removeCredit(rec, idx) {
+        const c = creditsOf(rec)[idx];
+        if (!c || !window.confirm("ลบใบลดหนี้ " + (c.cnNo || "") + " ออกจากใบเคลมนี้?\n(ใบเคลมจะกลับเป็นค้างรับ — ไม่มีผลกับสต๊อก)")) return;
+        onSave((ngReturns || []).map(r => {
+            if (r.id !== rec.id) return r;
+            const nr = { ...r, credits: creditsOf(r).filter((_, i) => i !== idx) };
+            nr.status = statusOf(nr);
+            return nr;
+        }));
+    }
     function removeRep(rec, idx) {
         if (!window.confirm("ลบรายการรับทดแทนนี้?")) return;
         onSave((ngReturns || []).map(r => {
@@ -3918,12 +4075,13 @@ function NgReturnPage({ ngReturns, materials, onSave, currentUser, toast, onRece
         }));
     }
     function exportNg() {
-        const headers = ["วันที่คืน", "วัตถุดิบ", "Size", "Temper", "Maker", "Lot ที่คืน (NG)", "PO", "จำนวน NG", "เหตุผล", "หมายเหตุ", "ผู้คืน", "สถานะ", "รับทดแทนแล้ว", "ค้างอีก", "Lot ทดแทน"];
+        const headers = ["วันที่คืน", "วัตถุดิบ", "Size", "Temper", "Maker", "Lot ที่คืน (NG)", "PO", "จำนวน NG", "เหตุผล", "หมายเหตุ", "ผู้คืน", "สถานะ", "รับทดแทน + ลดหนี้แล้ว", "ค้างอีก", "Lot ทดแทน", "ใบลดหนี้"];
         const fmtQ = o => ["kgs", "coil", "pcs", "m"].map(u => (o[u] > 0 ? Math.round(o[u] * 100) / 100 + (u === "kgs" ? " KGS" : u === "coil" ? " COIL" : u === "m" ? " M" : " PCS") : null)).filter(Boolean).join(" + ");
         const rows = list.map(r => {
             const rc = receivedOf(r); const st = statusOf(r);
             const rem = { kgs: Math.max(0, (r.kgs || 0) - rc.kgs), coil: Math.max(0, (r.coil || 0) - rc.coil), pcs: Math.max(0, (r.pcs || 0) - rc.pcs), m: Math.max(0, (r.m || 0) - rc.m) };
-            return [r.date, r.name, (r.size || "").replace(/^size:/i, ""), (r.temper && r.temper !== "-") ? r.temper : "-", r.maker, r.lotNo, r.po || "", fmtQ(r), r.reason, r.note || "", r.by, st === "replaced" ? "รับครบแล้ว" : st === "partial" ? "รับบางส่วน" : "รอรับทดแทน", fmtQ(rc), fmtQ(rem), repsOf(r).map(x => x.lotNo).join(", ")];
+            return [r.date, r.name, (r.size || "").replace(/^size:/i, ""), (r.temper && r.temper !== "-") ? r.temper : "-", r.maker, r.lotNo, r.po || "", fmtQ(r), r.reason, r.note || "", r.by, st === "replaced" ? (creditsOf(r).length && !repsOf(r).length ? "ลดหนี้แล้ว" : "ปิดแล้ว") : st === "partial" ? "รับบางส่วน" : "รอรับทดแทน", fmtQ(rc), fmtQ(rem), repsOf(r).map(x => x.lotNo).join(", "),
+                creditsOf(r).map(c => (c.cnNo || "-") + (c.date ? " (" + c.date + ")" : "") + " " + fmtQ(c)).join(", ")];
         });
         exportXLSX([{ name: "คืนเคลม NG", headers: headers, rows: rows }], "คืนเคลมNG_" + new Date().toISOString().slice(0, 10) + ".xlsx");
     }
@@ -3935,7 +4093,7 @@ function NgReturnPage({ ngReturns, materials, onSave, currentUser, toast, onRece
             " — วัตถุดิบที่รับเข้าแล้วพบ NG กด '🔄 NG' ที่ lot (หน้าคลังวัตถุดิบ → ดู Lot) เพื่อตัดออกจากสต๊อก | เมื่อ maker ส่ง lot ใหม่มา มาผูก 'lot ทดแทน' ที่นี่ ตรวจสอบย้อนได้ครบ"),
         React.createElement(Card, null,
             React.createElement("div", { style: { padding: "12px 14px", display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", borderBottom: `1px solid ${C.brd}` } },
-                [["all", "ทั้งหมด (" + (ngReturns || []).length + ")"], ["pending", "⏳ รอ/รับบางส่วน (" + nOpen + ")"], ["replaced", "✅ รับครบแล้ว"]].map(f => React.createElement("button", { key: f[0], onClick: () => setFilter(f[0]), style: { padding: "5px 13px", borderRadius: 20, fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", border: "1px solid " + (filter === f[0] ? C.acc : C.brd), background: filter === f[0] ? C.acc : "transparent", color: filter === f[0] ? "#fff" : C.tx2 } }, f[1])),
+                [["all", "ทั้งหมด (" + (ngReturns || []).length + ")"], ["pending", "⏳ รอ/รับบางส่วน (" + nOpen + ")"], ["replaced", "✅ ปิดแล้ว (แลก/ลดหนี้)"]].map(f => React.createElement("button", { key: f[0], onClick: () => setFilter(f[0]), style: { padding: "5px 13px", borderRadius: 20, fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", border: "1px solid " + (filter === f[0] ? C.acc : C.brd), background: filter === f[0] ? C.acc : "transparent", color: filter === f[0] ? "#fff" : C.tx2 } }, f[1])),
                 React.createElement("div", { style: { marginLeft: "auto" } }, React.createElement(Btn, { v: "ghost", sz: "sm", onClick: exportNg }, "📊 Export"))),
             React.createElement("div", { style: { overflowX: "auto" } },
                 React.createElement("table", { style: { width: "100%", borderCollapse: "collapse", fontSize: 12 } },
@@ -3961,7 +4119,20 @@ function NgReturnPage({ ngReturns, materials, onSave, currentUser, toast, onRece
                                     const st = statusOf(r), rc = receivedOf(r), reps = repsOf(r);
                                     const rem = { kgs: Math.max(0, (r.kgs || 0) - rc.kgs), coil: Math.max(0, (r.coil || 0) - rc.coil), pcs: Math.max(0, (r.pcs || 0) - rc.pcs), m: Math.max(0, (r.m || 0) - rc.m) };
                                     const uStr = (o) => unitsOf(r).map(u => o[u] > 0.001 ? (fmtQty(o[u], (u === "kgs" || u === "m") ? 1 : 0) + (u === "kgs" ? " KGS" : u === "coil" ? " COIL" : u === "m" ? " M" : " PCS")) : null).filter(Boolean).join(" · ");
-                                    const badge = st === "replaced" ? { c: C.ok, bg: "rgba(63,185,80,.1)", t: "✅ รับครบแล้ว" } : st === "partial" ? { c: C.acc2, bg: "rgba(9,105,218,.1)", t: "🟡 รับบางส่วน" } : { c: "#9a6700", bg: "rgba(154,103,0,.12)", t: "⏳ รอรับทดแทน" };
+                                    const crs = creditsOf(r);
+                                    const ii = r.invoiceIn;
+                                    if (ii) return React.createElement("div", null,
+                                        React.createElement(Tag, { color: C.ok, bg: "rgba(63,185,80,.1)", brd: C.ok + "40" }, "📄 รับเข้าคลังตาม Invoice แล้ว"),
+                                        React.createElement("div", { style: { fontSize: 10.5, fontFamily: "monospace", color: C.tx, marginTop: 4, lineHeight: 1.6 } },
+                                            "Invoice " + (ii.inv || "-") + (ii.po ? " · PO " + ii.po : ""),
+                                            React.createElement("br"), "เข้าคลังวันที่ " + fmtDate(ii.date) + " (lot เดิม " + r.lotNo + ")"),
+                                        React.createElement("div", { style: { fontSize: 10, color: C.tx2, marginTop: 1 } }, "ใบรับย้ายจากวันที่ " + fmtDate(ii.orig && ii.orig.recvDate) + " · โดย " + (ii.by || "-")),
+                                        onInvoiceUndo && React.createElement("span", { onClick: () => onInvoiceUndo(r), style: { display: "inline-block", marginTop: 4, fontSize: 10.5, color: C.err, cursor: "pointer", textDecoration: "underline" } }, "↩️ ยกเลิก (กดผิด)"));
+                                    const badge = st === "replaced"
+                                        ? (crs.length && !reps.length ? { c: "#8250df", bg: "rgba(130,80,223,.1)", t: "🧾 ลดหนี้แล้ว" }
+                                            : crs.length ? { c: C.ok, bg: "rgba(63,185,80,.1)", t: "✅ ปิดแล้ว (แลก + ลดหนี้)" }
+                                            : { c: C.ok, bg: "rgba(63,185,80,.1)", t: "✅ รับครบแล้ว" })
+                                        : st === "partial" ? { c: C.acc2, bg: "rgba(9,105,218,.1)", t: "🟡 รับบางส่วน" } : { c: "#9a6700", bg: "rgba(154,103,0,.12)", t: "⏳ รอรับทดแทน" };
                                     return React.createElement("div", null,
                                         React.createElement(Tag, { color: badge.c, bg: badge.bg, brd: badge.c + "40" }, badge.t),
                                         reps.length > 0 && React.createElement("div", { style: { marginTop: 4 } }, reps.map((x, xi) => (editRep && editRep.recId === r.id && editRep.idx === xi)
@@ -3976,8 +4147,19 @@ function NgReturnPage({ ngReturns, materials, onSave, currentUser, toast, onRece
                                                     + ((x.matId && x.matId !== r.matId && matById(x.matId)) ? " ⇒ เข้าเป็น " + matLbl(matById(x.matId)) : "")),
                                                 React.createElement("span", { onClick: () => { setEditRep({ recId: r.id, idx: xi }); setErf({ lotNo: x.lotNo, date: x.date || "", kgs: x.kgs || "", pcs: x.pcs || "", coil: x.coil || "", m: x.m || "" }); }, title: "แก้ไข", style: { color: C.acc2, cursor: "pointer", fontSize: 11 } }, "✏️"),
                                                 React.createElement("span", { onClick: () => onRemoveRep ? onRemoveRep(r, xi) : null, title: "ลบ", style: { color: C.err, cursor: "pointer", fontSize: 11 } }, "🗑️")))),
-                                        uStr(rc) && React.createElement("div", { style: { fontSize: 10, color: C.ok, marginTop: 2 } }, "รวมรับแล้ว: " + uStr(rc)),
-                                        uStr(rem) && React.createElement("div", { style: { fontSize: 10.5, color: "#9a6700", fontWeight: 700, marginTop: 1 } }, "⚠ ค้างอีก: " + uStr(rem)),
+                                        crs.length > 0 && React.createElement("div", { style: { marginTop: 4 } }, crs.map((c, ci) => React.createElement("div", { key: "cn" + ci, style: { fontSize: 10.5, fontFamily: "monospace", color: "#8250df", fontWeight: 700, marginBottom: 1, display: "flex", alignItems: "center", gap: 4 } },
+                                            React.createElement("span", { title: (c.note ? "หมายเหตุ: " + c.note + " · " : "") + "บันทึกโดย " + (c.by || "-") }, "🧾 ลดหนี้ " + (c.cnNo || "-") + " (" + [c.kgs > 0 ? fmtQty(c.kgs, 2) + "K" : null, c.coil > 0 ? fmtQty(c.coil) + "C" : null, c.pcs > 0 ? fmtQty(c.pcs) + "PCS" : null, c.m > 0 ? fmtQty(c.m, 2) + "M" : null].filter(Boolean).join("/") + ")" + (c.date ? " " + fmtDate(c.date) : "")),
+                                            React.createElement("span", { onClick: () => removeCredit(r, ci), title: "ลบใบลดหนี้", style: { color: C.err, cursor: "pointer", fontSize: 11 } }, "🗑️")))),
+                                        uStr(rc) && React.createElement("div", { style: { fontSize: 10, color: C.ok, marginTop: 2 } }, (crs.length ? "รวมปิดแล้ว (แลก + ลดหนี้): " : "รวมรับแล้ว: ") + uStr(rc)),
+                                        // ค้างอีก = ดูเฉพาะหน่วยนับหลัก · กิโลที่ต่างจากเดิมแสดงเป็นข้อมูลเฉย ๆ (ไม่ใช่ยอดค้าง)
+                                        (() => { const mu = mainUnitsOf(r); const rm = {}; mu.forEach(u => { rm[u] = rem[u]; });
+                                            const s = mu.map(u => rm[u] > 0.001 ? (fmtQty(rm[u], (u === "kgs" || u === "m") ? 1 : 0) + (u === "kgs" ? " KGS" : u === "coil" ? " COIL" : u === "m" ? " M" : " PCS")) : null).filter(Boolean).join(" · ");
+                                            return s ? React.createElement("div", { style: { fontSize: 10.5, color: "#9a6700", fontWeight: 700, marginTop: 1 } }, "⚠ ค้างอีก: " + s) : null; })(),
+                                        (() => { if (mainUnitsOf(r)[0] === "kgs" || !(r.kgs > 0) || !(rc.kgs > 0)) return null;
+                                            const d = Math.round((rc.kgs - r.kgs) * 100) / 100;
+                                            if (Math.abs(d) < 0.01 || st !== "replaced") return null;
+                                            return React.createElement("div", { style: { fontSize: 10, color: C.tx2, marginTop: 1 } },
+                                                "ℹ️ น้ำหนักของที่แลก " + (d > 0 ? "มากกว่า" : "น้อยกว่า") + "ของเดิม " + fmtQty(Math.abs(d), 2) + " kg (ตามน้ำหนักจริง ไม่ใช่ยอดค้าง)"); })(),
                                         st !== "replaced" && (linkId === r.id
                                             ? React.createElement("div", { style: { marginTop: 6, padding: 8, background: "rgba(9,105,218,.05)", borderRadius: 6, display: "flex", gap: 5, flexWrap: "wrap", alignItems: "flex-end" } },
                                                 siblingsOf(r).length > 1 && React.createElement("div", { style: { flexBasis: "100%" } },
@@ -3996,7 +4178,30 @@ function NgReturnPage({ ngReturns, materials, onSave, currentUser, toast, onRece
                                                 React.createElement(Btn, { v: "ghost", sz: "xs", onClick: () => setLinkId(null) }, "✕"))
                                             : React.createElement("button", { onClick: () => { setLinkId(r.id); setLf({ lotNo: "", date: new Date().toISOString().slice(0, 10), kgs: "", pcs: "", coil: "",
                                                     // เคลมเพราะผิดสเปค + มีหลาย Temper -> บังคับเลือกเอง (ของที่มาแลกมักเป็นอีก Temper) · อย่างอื่น = ตัวเดิม
-                                                    matId: (/ผิดสเปค/.test(r.reason || "") && siblingsOf(r).length > 1) ? "" : (r.matId || "") }); }, style: { display: "block", marginTop: 5, background: "rgba(9,105,218,.1)", border: "1px solid rgba(9,105,218,.3)", borderRadius: 5, color: C.acc2, cursor: "pointer", padding: "3px 9px", fontSize: 11, fontWeight: 700, fontFamily: "inherit" } }, "🔗 + รับ lot ทดแทน")));
+                                                    matId: (/ผิดสเปค/.test(r.reason || "") && siblingsOf(r).length > 1) ? "" : (r.matId || "") }); }, style: { display: "block", marginTop: 5, background: "rgba(9,105,218,.1)", border: "1px solid rgba(9,105,218,.3)", borderRadius: 5, color: C.acc2, cursor: "pointer", padding: "3px 9px", fontSize: 11, fontWeight: 700, fontFamily: "inherit" } }, "🔗 + รับ lot ทดแทน")),
+                                        // maker ไม่ส่งของแลก แต่ออกใบลดหนี้ให้ -> ปิดยอดค้างด้วยเลขที่ใบลดหนี้ (ไม่มีของเข้าคลัง)
+                                        st !== "replaced" && (cnId === r.id
+                                            ? React.createElement("div", { style: { marginTop: 6, padding: 8, background: "rgba(130,80,223,.06)", border: "1px solid rgba(130,80,223,.25)", borderRadius: 6, display: "flex", gap: 5, flexWrap: "wrap", alignItems: "flex-end" } },
+                                                React.createElement("div", { style: { flexBasis: "100%", fontSize: 10, color: "#8250df", fontWeight: 700 } }, "🧾 ปิดยอดด้วยใบลดหนี้ — ของถูกตัดออกจากคลังไปแล้วตอนคืน NG จะไม่มีของเข้าคลังเพิ่ม"),
+                                                React.createElement("div", null, React.createElement("div", { style: { fontSize: 9, color: C.tx2 } }, "เลขที่ใบลดหนี้ *"), React.createElement(Inp, { value: cf.cnNo, onChange: v => setCf(x => ({ ...x, cnNo: v })), placeholder: "เช่น CN-2611-001", style: { width: 130, fontFamily: "monospace" } })),
+                                                React.createElement("div", null, React.createElement("div", { style: { fontSize: 9, color: C.tx2 } }, "วันที่ใบลดหนี้"), React.createElement(Inp, { type: "date", value: cf.date, onChange: v => setCf(x => ({ ...x, date: v })), style: { width: 120 } })),
+                                                unitsOf(r).map(u => React.createElement("div", { key: "cf" + u }, React.createElement("div", { style: { fontSize: 9, color: C.tx2 } }, "ลดหนี้ " + (u === "kgs" ? "KGS" : u === "coil" ? "COIL" : u === "m" ? "M (เมตร)" : "PCS")), React.createElement(Inp, { type: "number", value: cf[u] != null ? cf[u] : "", onChange: v => setCf(x => ({ ...x, [u]: v })), placeholder: "ค้าง " + (Math.round(rem[u] * 100) / 100), style: { width: 90 } }))),
+                                                React.createElement("div", null, React.createElement("div", { style: { fontSize: 9, color: C.tx2 } }, "หมายเหตุ"), React.createElement(Inp, { value: cf.note || "", onChange: v => setCf(x => ({ ...x, note: v })), placeholder: "(ถ้ามี)", style: { width: 140 } })),
+                                                React.createElement(Btn, { v: "success", sz: "xs", onClick: () => saveCredit(r) }, "✓ บันทึกลดหนี้"),
+                                                React.createElement(Btn, { v: "ghost", sz: "xs", onClick: () => setCnId(null) }, "✕"))
+                                            : React.createElement("button", { onClick: () => { setCnId(r.id); setLinkId(null); setCf({ cnNo: "", date: new Date().toISOString().slice(0, 10), note: "" }); },
+                                                style: { display: "block", marginTop: 4, background: "rgba(130,80,223,.08)", border: "1px solid rgba(130,80,223,.3)", borderRadius: 5, color: "#8250df", cursor: "pointer", padding: "3px 9px", fontSize: 11, fontWeight: 700, fontFamily: "inherit" } }, "🧾 + ลดหนี้ (ไม่แลกของ)")),
+                                        // ของมาก่อน Invoice (พักไว้ทั้งลอต) -> Invoice มาแล้ว รับเข้าคลังเป็นลอตเดิม
+                                        st === "open" && !reps.length && !crs.length && onInvoiceIn && (invId === r.id
+                                            ? React.createElement("div", { style: { marginTop: 6, padding: 8, background: "rgba(26,127,55,.06)", border: "1px solid rgba(26,127,55,.3)", borderRadius: 6, display: "flex", gap: 5, flexWrap: "wrap", alignItems: "flex-end" } },
+                                                React.createElement("div", { style: { flexBasis: "100%", fontSize: 10, color: C.ok, fontWeight: 700, lineHeight: 1.5 } }, "📄 ของชิ้นเดิมอยู่ที่เราแล้ว — คืนเข้าคลังเป็น lot เดิม " + r.lotNo + " ทั้งลอต และย้ายใบรับไปวันที่ตาม Invoice (เดือนที่ของมาก่อนจะไม่มีทั้งยอดรับและยอดออก)"),
+                                                React.createElement("div", null, React.createElement("div", { style: { fontSize: 9, color: C.tx2 } }, "วันที่รับตาม Invoice *"), React.createElement(Inp, { type: "date", value: vf.date, onChange: v => setVf(x => ({ ...x, date: v })), style: { width: 130 } })),
+                                                React.createElement("div", null, React.createElement("div", { style: { fontSize: 9, color: C.tx2 } }, "เลขที่ Invoice *"), React.createElement(Inp, { value: vf.inv, onChange: v => setVf(x => ({ ...x, inv: v })), placeholder: "เลข Invoice", style: { width: 140, fontFamily: "monospace" } })),
+                                                React.createElement("div", null, React.createElement("div", { style: { fontSize: 9, color: C.tx2 } }, "PO"), React.createElement(Inp, { value: vf.po, onChange: v => setVf(x => ({ ...x, po: v })), style: { width: 100, fontFamily: "monospace" } })),
+                                                React.createElement(Btn, { v: "success", sz: "xs", disabled: invBusy, onClick: async () => { setInvBusy(true); try { const ok = await onInvoiceIn(r, vf); if (ok) setInvId(null); } finally { setInvBusy(false); } } }, invBusy ? "กำลังบันทึก..." : "✓ รับเข้าคลัง"),
+                                                React.createElement(Btn, { v: "ghost", sz: "xs", onClick: () => setInvId(null) }, "✕"))
+                                            : React.createElement("button", { onClick: () => { setInvId(r.id); setLinkId(null); setCnId(null); setVf({ date: new Date().toISOString().slice(0, 10), inv: "", po: r.po || "" }); },
+                                                style: { display: "block", marginTop: 4, background: "rgba(26,127,55,.08)", border: "1px solid rgba(26,127,55,.3)", borderRadius: 5, color: C.ok, cursor: "pointer", padding: "3px 9px", fontSize: 11, fontWeight: 700, fontFamily: "inherit" } }, "📄 Invoice มาแล้ว (ของอยู่ที่เรา)")));
                                 })()));
                         }))))));
 }
@@ -4116,14 +4321,21 @@ function QuickCheckPage({ materials, lots, toast }) {
         lines.push("ดูข้อมูลสด: " + window.location.origin + window.location.pathname + "?q=" + encodeURIComponent(q.trim()));
         doCopy(lines.join("\n"), "📋 คัดลอกผลแล้ว — วางใน LINE/Email ได้เลย");
     }
+    // Excel ภาษาอังกฤษ + แสดงเฉพาะหน่วยที่เกี่ยวข้องของแต่ละรายการ (Pradit 27/11/2026)
+    // ของเส้น = PCS อย่างเดียว · ม้วน (coil) = COIL + KGS (ทองแดงซื้อเป็นกิโล) · ของชั่ง = KGS · ของเมตร = M
+    // คอลัมน์หน่วยที่ไม่มีรายการไหนใช้เลย จะไม่ถูกสร้าง
     function exportResults() {
-        const headers = ["วัตถุดิบ", "Size", "Maker", "Temper", "คงเหลือ KGS", "คงเหลือ COIL", "คงเหลือ PCS", "คงเหลือ M (เมตร)", "สถานะ", "Part No. ที่เกี่ยวข้อง"];
-        const rows = results.map(x => {
-            const m = x.m; const st = x.st;
-            const has = st.kgs + st.pcs + st.coil + (st.m || 0) > 0;
-            return [m.name || "", (m.size || "").replace(/^size:/i, ""), m.maker || "", m.temper || "-", st.kgs > 0 ? Math.round(st.kgs * 100) / 100 : 0, st.coil > 0 ? st.coil : 0, st.pcs > 0 ? st.pcs : 0, (st.m || 0) > 0 ? Math.round(st.m * 100) / 100 : 0, has ? "มีของ" : "หมด", x.via.join(", ")];
+        const unitsFor = m => { const u = defaultUnitOf(m, (lots && lots[m.id]) || []); return u === "COIL" ? ["coil", "kgs"] : u === "M" ? ["m"] : u === "KGS" ? ["kgs"] : ["pcs"]; };
+        const COLS = [["pcs", "Balance (PCS)"], ["coil", "Balance (COIL)"], ["kgs", "Balance (KGS)"], ["m", "Balance (M)"]];
+        const per = results.map(x => ({ x: x, us: unitsFor(x.m) }));
+        const used = COLS.filter(c => per.some(p => p.us.indexOf(c[0]) >= 0));
+        const headers = ["Type material", "Size", "Maker", "Temper"].concat(used.map(c => c[1]));
+        const rows = per.map(p => {
+            const m = p.x.m, st = p.x.st;
+            const val = u => { if (p.us.indexOf(u) < 0) return ""; const v = Number(st[u]) || 0; return v > 0 ? ((u === "kgs" || u === "m") ? Math.round(v * 100) / 100 : v) : 0; };
+            return [m.name || "", (m.size || "").replace(/^size:/i, ""), m.maker || "", (m.temper && m.temper !== "-") ? m.temper : "-"].concat(used.map(c => val(c[0])));
         });
-        exportXLSX([{ name: "เช็คสต๊อก", headers: headers, rows: rows }], "เช็คสต๊อก_" + new Date().toISOString().slice(0, 10) + ".xlsx");
+        exportXLSX([{ name: "Stock Check", headers: headers, rows: rows }], "StockCheck_" + new Date().toISOString().slice(0, 10) + ".xlsx");
     }
     // การ์ดผลลัพธ์ 1 ใบ — ใช้ร่วมกันทั้งแบบคำเดียวและแบบค้นหลาย size
     function qcCard(x) {
@@ -6175,6 +6387,19 @@ function StkPage({ materials, lots, filter, setFilter, master, goto, onLotDetail
     // ปุ่มเลื่อนตารางซ้าย-ขวา — บางจอแถบเลื่อนอยู่ล่างสุดจนมองไม่เห็น กดปุ่มนี้ง่ายกว่า
     const tblBox = React.useRef(null);
     const slide = dx => { if (tblBox.current) tblBox.current.scrollBy({ left: dx, behavior: "smooth" }); };
+    // ── กติกาตารางคลัง (Pradit 01/12/2026): ตัวหนังสือต้องเห็นครบเสมอ ไม่ว่าจะเพิ่มข้อมูลยาวแค่ไหน ──
+    // ห้ามใส่ overflow:hidden / "..." / ความกว้างคอลัมน์ตายตัว / maxWidth ในตารางนี้
+    //   fit = คอลัมน์สั้น (ประเภท ตัวเลข สถานะ) กว้างพอดีข้อความ ไม่กินที่คนอื่น
+    //   txt = คอลัมน์ข้อความ (Maker ชื่อ Size Temper) แบ่งพื้นที่ที่เหลือตามความยาวจริง ถ้ายังไม่พอให้ขึ้นบรรทัดใหม่
+    const cellS = { padding: "7px 10px", borderBottom: `1px solid ${C.brd2}`, verticalAlign: "middle" };
+    const fitS = { ...cellS, width: "1%", whiteSpace: "nowrap" };
+    const txtS = { ...cellS, whiteSpace: "normal", overflowWrap: "anywhere", lineHeight: 1.35 };
+    const numS = { ...fitS, textAlign: "right", fontFamily: "monospace", fontWeight: 700, fontSize: 13 };
+    // กันคอลัมน์ข้อความถูกบีบจนแคบเกินอ่าน (จอแคบกว่านี้ ตารางจะเลื่อนซ้าย-ขวาแทน)
+    const minW = (w, child) => React.createElement("div", { style: { minWidth: w } }, child);
+    const heads = [["ประเภท", "left"], ["Maker", "left"], ["ชื่อ Material", "left"], [supOnly ? "ขนาดบรรจุ" : "Size", "left"],
+        ...(supOnly ? [] : [["Temper", "left"]]), ...(showNext ? [["Next Lot", "left"]] : []),
+        ...(supOnly ? [["คงเหลือ", "right"]] : uCols.map(x => [x[1], "right"])), ["Status", "center"], ["Lot", "center"]];
     return React.createElement("div", { style: { display: "flex", flexDirection: "column", height: "calc(100vh - 80px)" } },
         React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 12, flexWrap: "wrap", alignItems: "center" } },
             // ลำดับปุ่มหมวดในคลังวัตถุดิบ (เรียงเฉพาะการแสดงผล ไม่แตะข้อมูล master) — หมวดที่ไม่อยู่ในรายการไปต่อท้ายตามเดิม
@@ -6214,12 +6439,11 @@ function StkPage({ materials, lots, filter, setFilter, master, goto, onLotDetail
                     React.createElement(Btn, { v: "accent", sz: "xs", onClick: () => slide(420), style: { fontSize: 14, padding: "3px 11px" } }, "\u25B6")))),
         React.createElement(Card, { grow: true },
             React.createElement("div", { ref: tblBox, className: "xscroll", style: { overflowY: "auto", flex: 1, minHeight: 240 } },
-                // minWidth = ถ้าจอแคบกว่านี้ ให้เลื่อนซ้าย-ขวาได้ ดีกว่าบีบคอลัมน์จนอ่านไม่ออก
-                React.createElement("table", { style: { width: "100%", minWidth: 1040, borderCollapse: "collapse", fontSize: 12, tableLayout: "fixed" } },
-                    React.createElement("colgroup", null, [56, 96, "nm", "sz", ...(supOnly ? [] : [74]), ...(showNext ? [88] : []), ...(supOnly ? [132] : uCols.map(x => x[2])), 66, 72].map((w, ci) => React.createElement("col", { key: ci, style: w === "nm" ? { width: "15%" } : w === "sz" ? { width: "27%" } : { width: w } }))),
+                // tableLayout auto = ความกว้างคอลัมน์ปรับตามข้อความจริง (เดิม fixed ทำให้ Temper ยาวโดนตัด ทั้งที่ช่อง Size ว่าง)
+                React.createElement("table", { style: { width: "100%", borderCollapse: "collapse", fontSize: 12, tableLayout: "auto" } },
                     React.createElement("thead", { style: { position: "sticky", top: 0, zIndex: 3 } },
-                        React.createElement("tr", { style: { background: C.sur2 } }, ["ประเภท", "Maker", "ชื่อ Material", supOnly ? "ขนาดบรรจุ" : "Size", ...(supOnly ? [] : ["Temper"]), ...(showNext ? ["Next Lot"] : []), ...(supOnly ? ["คงเหลือ"] : uCols.map(x => x[1])), "Status", ""].map(h => React.createElement("th", { key: h, title: h, style: { overflow: "hidden", textOverflow: "ellipsis", padding: "5px 6px", textAlign: "left", fontSize: 10, fontWeight: 700, color: C.tx2, borderBottom: `1px solid ${C.brd}`, whiteSpace: "nowrap" } }, h)))),
-                    React.createElement("tbody", null, filtered.map((m) => {
+                        React.createElement("tr", { style: { background: C.sur2 } }, heads.map(h => React.createElement("th", { key: h[0], style: { padding: "8px 10px", textAlign: h[1], fontSize: 11, fontWeight: 700, color: C.tx2, borderBottom: `1px solid ${C.brd}`, whiteSpace: "nowrap" } }, h[0])))),
+                    React.createElement("tbody", null, filtered.map((m, ri) => {
                         const s = { kgs: (lots[m.id] || []).reduce((a, x) => a + (x.rem_kgs || 0), 0), pcs: (lots[m.id] || []).reduce((a, x) => a + (x.rem_pcs || 0), 0), coil: (lots[m.id] || []).reduce((a, x) => a + (x.rem_coil || 0), 0), m: (lots[m.id] || []).reduce((a, x) => a + (x.rem_m || 0), 0), next: (lots[m.id] || []).find(x => (x.rem_kgs || 0) > 0 || (x.rem_pcs || 0) > 0 || (x.rem_coil || 0) > 0 || (x.rem_m || 0) > 0), count: (lots[m.id] || []).length };
                         const ok = s.kgs > 0 || s.pcs > 0 || s.coil > 0 || (s.m || 0) > 0;
                         const low = ok && ((s.kgs > 0 && s.kgs < m.minStock) || (s.pcs > 0 && s.pcs < m.minStock));
@@ -6227,34 +6451,31 @@ function StkPage({ materials, lots, filter, setFilter, master, goto, onLotDetail
                         // ตรวจว่า row ก่อนหน้ามี size+name เดียวกัน → group แสดงสีต่าง
                         return React.createElement("tr", { key: m.id, style: { 
                     opacity: m.active === false ? .4 : 1,
-                    background: C.sur,
+                    background: ri % 2 ? "#fafbfc" : C.sur,
                     borderLeft: (() => {
                         const color = getMaterialColor(materials, m);
                         return color.border !== 'transparent' ? `5px solid ${color.border}` : '5px solid transparent';
                     })()
                 } },
-                            React.createElement("td", { style: { padding: "5px 6px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", borderBottom: C.brd2 } },
+                            React.createElement("td", { style: fitS },
                                 React.createElement(Tag, { color: mc.color || C.tx2, bg: mc.bg || "rgba(255,255,255,.06)", brd: `${mc.color || C.brd}44` }, m.type)),
-                            React.createElement("td", { title: m.maker || "", style: { padding: "5px 6px", maxWidth: 118, overflow: "hidden", borderBottom: C.brd2 } },
-                                React.createElement(Tag, (() => { const mk = getMakerColor(null, m); return { color: mk.text, bg: mk.bg, brd: mk.border }; })(), m.maker)),
-                            // ชื่อ Material ยาว (เช่น NQ31D005H01 HOLDER RUBBER) ให้ตัดขึ้นบรรทัดใหม่ อ่านได้ครบ ไม่ใช่ตัดหางทิ้ง
-                            React.createElement("td", { style: { padding: "5px 7px", fontWeight: 700, borderBottom: C.brd2, fontSize: 13, whiteSpace: "normal", wordBreak: "break-word", lineHeight: 1.3, verticalAlign: "middle", maxWidth: 210 } }, React.createElement("span", { title: m.name }, m.name)),
-                            // Size ของ PART ASSY ยาวมาก (บางตัว 50+ ตัวอักษร) ให้ตัดบรรทัดแทนตัดหาง จะได้อ่านครบ
-                            React.createElement("td", { title: sizeTxt(m.size), style: { padding: "5px 7px", fontFamily: "monospace", fontSize: 12.5, borderBottom: C.brd2, whiteSpace: "normal", wordBreak: "break-word", lineHeight: 1.3, fontWeight: 700, color: C.tx } }, sizeTxt(m.size)),
+                            React.createElement("td", { style: txtS }, minW(90,
+                                React.createElement(Tag, (() => { const mk = getMakerColor(null, m); return { wrap: true, color: mk.text, bg: mk.bg, brd: mk.border }; })(), m.maker))),
+                            React.createElement("td", { style: { ...txtS, fontWeight: 700, fontSize: 13 } }, minW(130, m.name)),
+                            React.createElement("td", { style: { ...txtS, fontFamily: "monospace", fontSize: 12.5, fontWeight: 700, color: C.tx } }, minW(150, sizeTxt(m.size))),
                             // Temper ไม่เกี่ยวกับวัสดุสิ้นเปลือง (น้ำยา/แก๊ส/กล่องไม่มี temper) — ซ่อนทั้งคอลัมน์
-                            !supOnly && (() => { const tc = getTemperColor(materials, m); const diff = tc.border !== 'transparent'; return React.createElement("td", { style: { padding: "5px 6px", maxWidth: 92, overflow: "hidden", fontSize: 11, borderBottom: C.brd2 } }, diff ? React.createElement(Tag, { color: tc.text, bg: tc.bg, brd: tc.border }, m.temper || "-") : React.createElement("span", { style: { color: C.tx2 } }, m.temper || "-")); })(),
-                            showNext && React.createElement("td", { style: { padding: "5px 6px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", borderBottom: C.brd2 } }, s.next ? React.createElement(React.Fragment, null,
-                                React.createElement(Tag, { color: C.acc, bg: "rgba(9,105,218,.1)", brd: "rgba(9,105,218,.3)" },
-                                    "\u25B6 ",
-                                    s.next.lotNo),
-                                React.createElement("div", { style: { fontSize: 9, color: C.tx2, marginTop: 1 } },
+                            !supOnly && (() => { const tc = getTemperColor(materials, m); const diff = tc.border !== 'transparent'; return React.createElement("td", { style: txtS }, minW(90, diff ? React.createElement(Tag, { wrap: true, color: tc.text, bg: tc.bg, brd: tc.border }, m.temper || "-") : React.createElement("span", { style: { color: C.tx2 } }, m.temper || "-"))); })(),
+                            showNext && React.createElement("td", { style: txtS }, minW(110, s.next ? React.createElement(React.Fragment, null,
+                                React.createElement(Tag, { wrap: true, color: C.acc, bg: "rgba(9,105,218,.1)", brd: "rgba(9,105,218,.3)" },
+                                    "▶ " + s.next.lotNo),
+                                React.createElement("div", { style: { fontSize: 10, color: C.tx2, marginTop: 1 } },
                                     s.count,
-                                    " lots")) : React.createElement("span", { style: { color: C.tx3 } }, "-")),
+                                    " lots")) : React.createElement("span", { style: { color: C.tx3 } }, "-"))),
                             ...(supOnly ? [(() => {
                                 // คงเหลือของวัสดุสิ้นเปลือง — เขียนหน่วยจริงต่อท้ายเลข (ลิตร / กก. / ถัง / ใบ)
                                 const v = supRem(m);
                                 const pt = supPackTxt(m, v);
-                                return React.createElement("td", { key: "suprem", style: { padding: "5px 6px", whiteSpace: "nowrap", fontFamily: "monospace", fontWeight: 700, borderBottom: C.brd2, fontSize: 13, color: v > 0 ? C.tx : C.tx3 } },
+                                return React.createElement("td", { key: "suprem", style: { ...numS, color: v > 0 ? C.tx : C.tx3 } },
                                     v > 0 ? fmtQty(v, v % 1 === 0 ? 0 : 2) : "0",
                                     React.createElement("span", { style: { fontSize: 10.5, fontWeight: 600, color: C.tx2, marginLeft: 4 } }, unitWordOf(m.type, m.unit, m.size)),
                                     pt && React.createElement("span", { style: { fontSize: 10.5, fontWeight: 700, color: "#1a7f37", marginLeft: 5 } }, "(" + pt + ")"));
@@ -6263,11 +6484,11 @@ function StkPage({ materials, lots, filter, setFilter, master, goto, onLotDetail
                                 const rel = unitsForMat(m)[k];
                                 const v = k === "kgs" ? s.kgs : k === "pcs" ? s.pcs : k === "coil" ? s.coil : (s.m || 0);
                                 // หน่วยที่ไม่เกี่ยวกับชนิดนี้ ทำจางไว้ ให้สายตาไปโฟกัสหน่วยที่ใช้จริง
-                                return React.createElement("td", { key: k, style: { padding: "5px 6px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontFamily: "monospace", fontWeight: 700, borderBottom: C.brd2, fontSize: 13, color: v > 0 ? C.tx : rel ? C.tx3 : "rgba(140,149,159,.35)" } }, v > 0 ? fmtQty(v, isSupplyType(m.type) ? 0 : (k === "pcs" || k === "coil" ? 0 : k === "kgs" ? 2 : 1)) : rel ? "-" : "");
+                                return React.createElement("td", { key: k, style: { ...numS, color: v > 0 ? C.tx : rel ? C.tx3 : "rgba(140,149,159,.35)" } }, v > 0 ? fmtQty(v, isSupplyType(m.type) ? 0 : (k === "pcs" || k === "coil" ? 0 : k === "kgs" ? 2 : 1)) : rel ? "-" : "");
                             })),
-                            React.createElement("td", { style: { padding: "5px 6px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", borderBottom: C.brd2 } },
+                            React.createElement("td", { style: { ...fitS, textAlign: "center" } },
                                 React.createElement(Tag, { color: !ok ? C.err : low ? C.warn : C.ok, bg: !ok ? "rgba(248,81,73,.1)" : low ? "rgba(210,153,34,.1)" : "rgba(63,185,80,.1)", brd: !ok ? "rgba(248,81,73,.2)" : low ? "rgba(210,153,34,.2)" : "rgba(63,185,80,.2)" }, !ok ? "❌ หมด" : low ? "⚠️ ต่ำ" : "✅ ปกติ")),
-                            React.createElement("td", { style: { padding: "5px 6px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", borderBottom: C.brd2 } },
+                            React.createElement("td", { style: { ...fitS, textAlign: "center" } },
                                 (() => {
                                     const ml = lots[m.id] || [];
                                     // \u0E19\u0E31\u0E1A\u0E40\u0E09\u0E1E\u0E32\u0E30 lot \u0E17\u0E35\u0E48\u0E23\u0E31\u0E1A\u0E02\u0E2D\u0E07\u0E40\u0E02\u0E49\u0E32\u0E21\u0E32\u0E08\u0E23\u0E34\u0E07 \u2014 lot \u0E17\u0E35\u0E48\u0E1B\u0E23\u0E31\u0E1A\u0E22\u0E2D\u0E14\u0E40\u0E1B\u0E47\u0E19 0 \u0E44\u0E21\u0E48\u0E04\u0E27\u0E23\u0E17\u0E33\u0E43\u0E2B\u0E49\u0E40\u0E02\u0E49\u0E32\u0E43\u0E08\u0E1C\u0E34\u0E14\u0E27\u0E48\u0E32\u0E21\u0E35\u0E02\u0E2D\u0E07
@@ -6904,6 +7125,8 @@ function MonthEndPage({ materials, lots, issueHist, recvHist, ngReturns, group, 
     // ไม่งั้นเดือนที่มีคืน NG จะขึ้นยอดยกมาติดลบเท่ากับจำนวนที่คืน
     (ngReturns || []).forEach(r => {
         if (!r || !r.matId || !inMon[r.matId]) return;
+        // ของมาก่อน Invoice ที่ปิดแล้ว: ใบรับเดิมถูกย้ายไปเดือนของ Invoice + ยอดคืนเข้าลอตแล้ว -> ไม่ใช่ยอดออก
+        if (!ngCountsAsOut(r, lots[r.matId])) return;
         const d = String(r.date || "").slice(0, 7); if (d.length !== 7) return;
         if (mon && d > mon) add(after[r.matId].is, r);
         else if (!mon || d === mon) add(inMon[r.matId].is, r);
@@ -6994,7 +7217,7 @@ function MonthEndPage({ materials, lots, issueHist, recvHist, ngReturns, group, 
         (issueHist || []).forEach(r => { const mm = matOf(r); if (!mm || mm.id !== x.m.id || !inRange(r.date)) return;
             list.push({ d: String(r.date || ""), ty: "จ่าย", doc: r.reqId || "-", lot: r.lotNo || "-", sg: -1,
                 q: Number(r[x.mainF]) || 0, k: Number(r.kgs) || 0 }); });
-        (ngReturns || []).forEach(r => { if (!r || r.matId !== x.m.id || !inRange(r.date)) return;
+        (ngReturns || []).forEach(r => { if (!r || r.matId !== x.m.id || !inRange(r.date) || !ngCountsAsOut(r, lots[r.matId])) return;
             list.push({ d: String(r.date || ""), ty: "จ่าย", doc: "คืน/เคลม NG", lot: r.lotNo || "-", sg: -1,
                 q: Number(r[x.mainF]) || 0, k: Number(r.kgs) || 0 }); });
         list.sort((a, b) => a.d.localeCompare(b.d) || (a.ty === "รับ" ? -1 : 1));
@@ -7155,6 +7378,197 @@ function MonthEndPage({ materials, lots, issueHist, recvHist, ngReturns, group, 
                             })()))]))))));
 }
 // ════════════════════════════════════════════════════════════
+// สรุปน้ำมัน/น้ำยา แยกตามแผนก (อยู่ในหน้า ต้นทุนวัสดุสิ้นเปลือง)
+// อ่านประวัติจ่ายจริงอย่างเดียว ไม่เขียนข้อมูลใด ๆ — ใช้ matOf/priceOf/qtyOf ตัวเดียวกับหน้าเดิม
+// ยอดรวมทุกแผนกจึงต้องเท่ากับ "เบิกใช้จริง" ของน้ำมัน+น้ำยา เสมอ
+// ════════════════════════════════════════════════════════════
+function SupplyDeptView({ rows, matOf, priceOf, qtyOf, mon, monLbl }) {
+    const KINDS = [["OIL", "น้ำมัน", "#bc4c00"], ["CHEM", "น้ำยาล้างงาน", "#8250df"]];
+    const [kind, setKind] = useState("");       // "" = น้ำมัน + น้ำยา
+    const [item, setItem] = useState("");       // id ของรายการ ("" = ทุกรายการ)
+    const [sortBy, setSortBy] = useState("l");  // l = ลิตร · b = มูลค่า
+    const [openDept, setOpenDept] = useState("");
+    const r2 = n => Math.round((n || 0) * 100) / 100;
+    const qTxt = v => fmtQty(r2(v), r2(v) % 1 === 0 ? 0 : 2);
+    const kOf = m => String(m.type).toUpperCase();
+    const uOf = m => unitWordOf(m.type, m.unit, m.size);
+    const isL = m => uOf(m) === "ลิตร";
+    const itemLbl = m => m.name + " " + sizeTxt(m.size);
+    const kindLbl = k => (KINDS.find(x => x[0] === k) || [])[1] || "น้ำมัน + น้ำยา";
+    // แถวจ่ายจริงของน้ำมัน/น้ำยา ในเดือนที่เลือก
+    const base = [];
+    (rows || []).forEach(r => {
+        if (mon && String(r.date || "").slice(0, 7) !== mon) return;
+        const m = matOf(r);
+        if (!isLiquidSupply(m)) return;
+        const qty = qtyOf(r);
+        if (!qty) return;
+        const p = priceOf(m).p;
+        base.push({ r: r, m: m, qty: qty, p: p, baht: p > 0 ? p * qty : 0,
+            dept: String(r.dept || "").trim().replace(/^-$/, "") || "ไม่ระบุแผนก" });
+    });
+    const items = [];
+    base.forEach(x => { if ((!kind || kOf(x.m) === kind) && !items.some(m => m.id === x.m.id)) items.push(x.m); });
+    items.sort((a, b) => itemLbl(a).localeCompare(itemLbl(b)));
+    const itemOn = items.some(m => m.id === item) ? item : "";   // เปลี่ยนเดือนแล้วไม่มีรายการนี้ = กลับไปทุกรายการ
+    const use = base.filter(x => (!kind || kOf(x.m) === kind) && (!itemOn || x.m.id === itemOn));
+    const blank = () => ({ l: 0, b: 0, OIL: { l: 0, b: 0 }, CHEM: { l: 0, b: 0 }, reqs: new Set(), items: {} });
+    const addTo = (a, x) => {
+        const l = isL(x.m) ? x.qty : 0;         // รายการที่ไม่ได้เบิกเป็นลิตร ห้ามเอามาบวกเป็นลิตร (มูลค่ายังนับ)
+        a.l += l;
+        a.b += x.baht;
+        a[kOf(x.m)].l += l;
+        a[kOf(x.m)].b += x.baht;
+        const it = a.items[x.m.id] || (a.items[x.m.id] = { m: x.m, qty: 0, b: 0, p: x.p, reqs: new Set() });
+        it.qty += x.qty;
+        it.b += x.baht;
+        if (x.r.reqId) { a.reqs.add(x.r.reqId); it.reqs.add(x.r.reqId); }
+    };
+    const total = blank(), byDept = {};
+    use.forEach(x => {
+        if (!byDept[x.dept]) byDept[x.dept] = { dept: x.dept, ...blank() };
+        addTo(byDept[x.dept], x);
+        addTo(total, x);
+    });
+    const depts = Object.values(byDept).sort((a, b) => (b[sortBy] - a[sortBy]) || (b.b - a.b) || (b.l - a.l) || a.dept.localeCompare(b.dept));
+    const maxV = depts.reduce((s, d) => Math.max(s, d[sortBy]), 0);
+    const pct = (v, t) => t > 0 ? (v / t) * 100 : 0;
+    const itemsOf = d => Object.values(d.items).sort((a, b) => b.b - a.b || b.qty - a.qty);
+    // แสดงเฉพาะกลุ่มที่มีการเบิกจริง จะได้ไม่มีคอลัมน์ว่าง
+    const kinds = KINDS.filter(k => use.some(x => kOf(x.m) === k[0]));
+    const split = kinds.length > 1;
+    const noPrice = [...new Set(use.filter(x => !(x.p > 0)).map(x => itemLbl(x.m)))];
+    const notL = [...new Set(use.filter(x => !isL(x.m)).map(x => itemLbl(x.m)))];
+    // แผนกที่มากที่สุด (ถ้าเท่ากันหลายแผนก แสดงครบทุกแผนก)
+    const topOf = f => {
+        const mx = depts.reduce((s, d) => Math.max(s, d[f]), 0);
+        return { v: mx, names: mx > 0 ? depts.filter(d => Math.abs(d[f] - mx) < 0.005).map(d => d.dept).join(", ") : "—" };
+    };
+    const tL = topOf("l"), tB = topOf("b");
+    const filterLbl = itemOn ? itemLbl(items.find(m => m.id === itemOn)) : kindLbl(kind);
+    const dl = () => {
+        const perKind = f => split ? kinds.reduce((a, k) => a.concat(f(k)), []) : [];
+        const line = (no, name, d) => [no, name, d.reqs.size].concat(
+            perKind(k => [r2(d[k[0]].l), r2(d[k[0]].b)]),
+            [r2(d.l), r2(d.b), r2(pct(d.l, total.l)), r2(pct(d.b, total.b))]);
+        const money = (p, v) => p > 0 ? r2(v) : "ยังไม่ตั้งราคา";
+        const detail = [];
+        depts.forEach(d => itemsOf(d).forEach(it => detail.push([d.dept, kindLbl(kOf(it.m)), itemLbl(it.m), it.reqs.size,
+            r2(it.qty), uOf(it.m), it.p > 0 ? it.p : "", money(it.p, it.b)])));
+        const bills = [...use]
+            .sort((a, b) => String(a.r.date).localeCompare(String(b.r.date)) || String(a.r.reqId).localeCompare(String(b.r.reqId)))
+            .map(x => [fmtDate(x.r.date), x.r.reqId || "", x.dept, x.r.requester || "", itemLbl(x.m), x.r.lotNo || "",
+                r2(x.qty), uOf(x.m), x.p > 0 ? x.p : "", money(x.p, x.baht)]);
+        exportXLSX([
+            { name: "สรุปตามแผนก",
+                headers: ["อันดับ", "แผนก", "จำนวนใบเบิก"].concat(
+                    perKind(k => [k[1] + " (ลิตร)", k[1] + " มูลค่า (บาท)"]),
+                    ["รวม (ลิตร)", "รวมมูลค่า (บาท)", "สัดส่วนลิตร (%)", "สัดส่วนเงิน (%)"]),
+                rows: depts.map((d, i) => line(i + 1, d.dept, d)).concat([line("", "รวมทุกแผนก", total)]) },
+            { name: "แยกตามรายการ",
+                headers: ["แผนก", "ประเภท", "รายการ", "จำนวนใบเบิก", "จำนวน", "หน่วย", "ราคา/หน่วย (บาท)", "มูลค่า (บาท)"],
+                rows: detail },
+            { name: "รายใบเบิก",
+                headers: ["วันที่", "เลขที่ใบเบิก", "แผนก", "ผู้เบิก", "รายการ", "Lot", "จำนวน", "หน่วย", "ราคา/หน่วย (บาท)", "มูลค่า (บาท)"],
+                rows: bills }
+        ], `${kind ? kindLbl(kind) : "น้ำมัน-น้ำยา"}_แยกตามแผนก_${mon || "ทุกเดือน"}.xlsx`);
+    };
+    const chip = (active, label, onClick, key) => React.createElement("button", { key: key, onClick: onClick,
+        style: { padding: "7px 16px", borderRadius: 20, fontSize: 12.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+            border: `1px solid ${active ? C.acc : C.brd}`, background: active ? C.acc : "transparent", color: active ? "#fff" : C.tx2, whiteSpace: "nowrap" } }, label);
+    const lab = (t, gap) => React.createElement("span", { style: { fontSize: 12, fontWeight: 700, color: C.tx2, marginRight: 3, marginLeft: gap ? 10 : 0 } }, t);
+    const box = (lbl, big, sub, col, bg) => React.createElement("div", { style: { flex: "1 1 220px", padding: "16px 22px", background: bg, borderRight: `1px solid ${C.brd}` } },
+        React.createElement("div", { style: { fontSize: 12.5, color: C.tx2, fontWeight: 700 } }, lbl),
+        React.createElement("div", { style: { fontSize: 26, fontWeight: 800, color: col, lineHeight: 1.3 } }, big),
+        React.createElement("div", { style: { fontSize: 12, color: C.tx2, marginTop: 2 } }, sub));
+    const warn = t => React.createElement("div", { style: { background: "rgba(210,153,34,.1)", border: "1px solid rgba(210,153,34,.35)", borderRadius: 8, padding: "10px 14px", fontSize: 12, color: "#9a6700", lineHeight: 1.7, marginBottom: 10 } }, t);
+    const th = (t, o = {}) => React.createElement("th", { key: o.key, rowSpan: o.rs, colSpan: o.cs,
+        style: { padding: "7px 13px", textAlign: o.al || "right", fontSize: 11, fontWeight: 700, color: o.col || C.tx2, borderBottom: `1px solid ${C.brd}`, whiteSpace: "nowrap" } }, t);
+    const td = (t, o = {}) => React.createElement("td", { key: o.key,
+        style: { padding: o.pad || "10px 13px", textAlign: o.al || "right", fontFamily: o.al ? "inherit" : "monospace", fontWeight: o.b ? 800 : 400, color: o.col || C.tx, borderBottom: C.brd2, whiteSpace: "nowrap" } }, t);
+    const litre = (v, col, b, key) => td(v > 0 ? qTxt(v) : "—", { col: v > 0 ? col : C.tx3, b: b, key: key });
+    const baht = (v, col, b, key) => td(v > 0 ? fmtQty(v, 2) : "—", { col: v > 0 ? col : C.tx3, b: b, key: key });
+    const kindCells = (d, b) => split ? kinds.reduce((a, k) => a.concat([litre(d[k[0]].l, k[2], b, k[0] + "l"), baht(d[k[0]].b, k[2], b, k[0] + "b")]), []) : null;
+    const nCol = 6 + (split ? kinds.length * 2 : 0);
+    const hs = split ? 2 : 1;
+    return React.createElement("div", null,
+        React.createElement(Card, null,
+            React.createElement("div", { style: { padding: "12px 14px", display: "flex", gap: 7, flexWrap: "wrap", alignItems: "center" } },
+                lab("ประเภท"),
+                chip(kind === "", "น้ำมัน + น้ำยา", () => { setKind(""); setItem(""); }, "_a"),
+                KINDS.map(k => chip(kind === k[0], k[1], () => { setKind(k[0]); setItem(""); }, k[0])),
+                lab("รายการ", 1),
+                React.createElement(Sel, { value: itemOn, onChange: setItem, placeholder: "ทุกรายการ",
+                    options: items.map(m => ({ v: m.id, l: itemLbl(m) })), style: { width: 290, maxWidth: "100%" } }),
+                lab("จัดอันดับตาม", 1),
+                chip(sortBy === "l", "จำนวนลิตร", () => setSortBy("l"), "_l"),
+                chip(sortBy === "b", "มูลค่า (บาท)", () => setSortBy("b"), "_b"))),
+        depts.length === 0
+            ? React.createElement(Card, null, React.createElement("div", { style: { padding: 30, textAlign: "center", color: C.tx2, fontSize: 13 } },
+                "ยังไม่มีการเบิก" + filterLbl + (mon ? " ใน" + monLbl(mon) : "")))
+            : React.createElement(Card, null,
+                React.createElement("div", { style: { padding: "14px 22px", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 14 } },
+                    React.createElement("div", { style: { fontSize: 13, fontWeight: 800 } }, "📅 " + monLbl(mon) + " · " + filterLbl),
+                    React.createElement(Btn, { v: "success", onClick: dl }, "📊 ดึง Excel แยกตามแผนก")),
+                React.createElement("div", { style: { display: "flex", flexWrap: "wrap", borderTop: `1px solid ${C.brd}`, borderBottom: `1px solid ${C.brd}` } },
+                    box("🏆 เบิกมากที่สุด (ลิตร)", tL.names, qTxt(tL.v) + " ลิตร · " + fmtQty(pct(tL.v, total.l), 1) + "% ของทั้งหมด", "#0969da", "rgba(9,105,218,.06)"),
+                    box("💰 มูลค่าสูงที่สุด (บาท)", tB.names, fmtQty(tB.v, 2) + " บาท · " + fmtQty(pct(tB.v, total.b), 1) + "% ของทั้งหมด", "#1a7f37", "rgba(26,127,55,.06)"),
+                    box("รวมทุกแผนก (" + depts.length + " แผนก)", qTxt(total.l) + " ลิตร", fmtQty(total.b, 2) + " บาท · " + total.reqs.size + " ใบเบิก", C.tx, "transparent")),
+                React.createElement("div", { style: { overflowX: "auto" } },
+                    React.createElement("table", { style: { width: "100%", minWidth: split ? 900 : 620, borderCollapse: "collapse", fontSize: 13 } },
+                        React.createElement("thead", null,
+                            React.createElement("tr", { style: { background: C.sur2 } },
+                                th("อันดับ", { rs: hs, al: "center" }),
+                                th("แผนก", { rs: hs, al: "left" }),
+                                th("ใบเบิก", { rs: hs }),
+                                split ? kinds.map(k => th(k[1], { key: k[0], cs: 2, al: "center", col: k[2] })) : null,
+                                split ? th("รวม", { cs: 2, al: "center", col: C.tx }) : [th("ลิตร", { key: "l" }), th("มูลค่า (บาท)", { key: "b" })],
+                                th(sortBy === "l" ? "สัดส่วน (ลิตร)" : "สัดส่วน (บาท)", { rs: hs, al: "left" })),
+                            split ? React.createElement("tr", { style: { background: C.sur2 } },
+                                kinds.concat([["T"]]).reduce((a, k) => a.concat([th("ลิตร", { key: k[0] + "l" }), th("บาท", { key: k[0] + "b" })]), [])) : null),
+                        React.createElement("tbody", null, depts.map((d, i) => {
+                            const op = openDept === d.dept;
+                            return React.createElement(React.Fragment, { key: d.dept },
+                                React.createElement("tr", { onClick: () => setOpenDept(op ? "" : d.dept), title: "กดเพื่อดูว่าเบิกรายการไหนบ้าง",
+                                    style: { cursor: "pointer", background: op ? "rgba(9,105,218,.05)" : "transparent" } },
+                                    td(i + 1, { al: "center", b: i === 0 }),
+                                    td((op ? "▾ " : "▸ ") + d.dept, { al: "left", b: 1, col: d.dept === "ไม่ระบุแผนก" ? C.warn : C.tx }),
+                                    td(d.reqs.size, { col: C.tx2 }),
+                                    kindCells(d),
+                                    litre(d.l, C.tx, 1),
+                                    baht(d.b, "#1a7f37", 1),
+                                    React.createElement("td", { style: { padding: "10px 13px", borderBottom: C.brd2, minWidth: 130 } },
+                                        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8 } },
+                                            React.createElement("div", { style: { flex: 1, height: 8, borderRadius: 4, background: C.sur2, overflow: "hidden" } },
+                                                React.createElement("div", { style: { height: "100%", width: pct(d[sortBy], maxV) + "%", background: sortBy === "l" ? "#0969da" : "#1a7f37" } })),
+                                            React.createElement("span", { style: { fontFamily: "monospace", fontSize: 12, width: 46, textAlign: "right" } }, fmtQty(pct(d[sortBy], total[sortBy]), 1) + "%")))),
+                                op ? React.createElement("tr", { style: { background: "rgba(9,105,218,.03)" } },
+                                    React.createElement("td", { colSpan: nCol, style: { padding: "4px 13px 12px 60px", borderBottom: C.brd2 } },
+                                        React.createElement("table", { style: { borderCollapse: "collapse", fontSize: 12.5 } },
+                                            React.createElement("thead", null, React.createElement("tr", null,
+                                                th("รายการ", { al: "left" }), th("ใบเบิก"), th("จำนวน"), th("ราคา/หน่วย"), th("มูลค่า (บาท)"))),
+                                            React.createElement("tbody", null, itemsOf(d).map(it => React.createElement("tr", { key: it.m.id },
+                                                td(itemLbl(it.m), { al: "left", pad: "6px 13px" }),
+                                                td(it.reqs.size, { pad: "6px 13px", col: C.tx2 }),
+                                                td(qTxt(it.qty) + " " + uOf(it.m), { pad: "6px 13px" }),
+                                                td(it.p > 0 ? fmtQty(it.p, 2) : "—", { pad: "6px 13px", col: C.tx2 }),
+                                                td(it.p > 0 ? fmtQty(it.b, 2) : "ยังไม่ตั้งราคา", { pad: "6px 13px", b: 1, col: it.p > 0 ? "#1a7f37" : C.warn }))))))) : null);
+                        })),
+                        React.createElement("tfoot", null,
+                            React.createElement("tr", { style: { background: C.sur2 } },
+                                td(""),
+                                td("รวมทุกแผนก", { al: "left", b: 1 }),
+                                td(total.reqs.size, { b: 1 }),
+                                kindCells(total, 1),
+                                litre(total.l, C.tx, 1),
+                                baht(total.b, "#1a7f37", 1),
+                                td("")))))),
+        notL.length > 0 && warn("⚠️ รายการที่ไม่ได้เบิกเป็นลิตร (ไม่รวมในช่องลิตร แต่รวมในมูลค่า): " + notL.join(", ")),
+        noPrice.length > 0 && warn("⚠️ ยังไม่ได้ตั้งราคา มูลค่าจึงยังไม่ครบ: " + noPrice.join(", ")),
+        React.createElement("div", { style: { fontSize: 12, color: C.tx2, lineHeight: 1.7, padding: "0 4px 10px" } },
+            "นับจากจำนวนที่จ่ายจริง (ใบที่ยังไม่จ่ายไม่นับ) · แผนกตามที่ระบุในใบเบิก · มูลค่า = จำนวนที่จ่าย × ราคา/หน่วย ชุดเดียวกับแท็บ “ซื้อเข้า–เบิกใช้”"));
+}
+// ════════════════════════════════════════════════════════════
 // SUPPLY COST PAGE — ดูต้นทุนวัสดุสิ้นเปลืองอย่างเดียว ไม่มีตารางรายการมาบัง
 // เลือกเดือนด้วยปุ่มใหญ่ เทียบกับเดือนก่อนให้เลย กด Excel ส่งบัญชีได้ทันที
 // ════════════════════════════════════════════════════════════
@@ -7193,6 +7607,8 @@ function SupplyCostPage({ issueHist, recvHist, materials, priceMap, lotPriceMap 
     const months = [...new Set([].concat(supRows, recRows).map(r => String(r.date || "").slice(0, 7)).filter(x => x.length === 7))].sort().reverse();
     const [mon, setMon] = useState(months[0] || "");
     const [typ, setTyp] = useState("");
+    const [view, setView] = useState("cost");   // cost = ซื้อเข้า–เบิกใช้ (เดิม) · dept = น้ำมัน/น้ำยา แยกตามแผนก
+    const qtyOf = r => Number(r.pcs) || Number(r.kgs) || 0;
     const years = [...new Set(months.map(m => m.slice(0, 4)))].sort().reverse();
     const [year, setYear] = useState((months[0] || "").slice(0, 4) || String(new Date().getFullYear()));
     const TYPE_LBL = { GAS: "แก๊ส", OIL: "น้ำมัน", CHEM: "น้ำยาล้างงาน", BOX: "กล่องกระดาษ" };
@@ -7206,7 +7622,6 @@ function SupplyCostPage({ issueHist, recvHist, materials, priceMap, lotPriceMap 
             return agg[m.id];
         };
         const inMonth = r => !month || String(r.date || "").slice(0, 7) === month;
-        const qtyOf = r => Number(r.pcs) || Number(r.kgs) || 0;
         supRows.forEach(r => {
             if (!inMonth(r)) return;
             const m = matOf(r); if (!m || (typ && m.type !== typ)) return;
@@ -7259,6 +7674,10 @@ function SupplyCostPage({ issueHist, recvHist, materials, priceMap, lotPriceMap 
                 "เทียบ ", React.createElement("b", { style: { color: "#0969da" } }, "มูลค่าที่ซื้อเข้า"), " กับ ",
                 React.createElement("b", { style: { color: "#1a7f37" } }, "มูลค่าที่เบิกใช้จริง"),
                 " ในเดือนเดียวกัน — ฝั่งซื้อใช้ราคาที่กรอกไว้ตอนรับของแต่ละ Lot ฝั่งใช้คิดจาก ปริมาณที่เบิก × ราคา/หน่วย")),
+        React.createElement("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 } },
+            [["cost", "🧾 ซื้อเข้า–เบิกใช้"], ["dept", "🏭 น้ำมัน/น้ำยา แยกตามแผนก"]].map(t => React.createElement("button", { key: t[0], onClick: () => setView(t[0]),
+                style: { padding: "9px 18px", borderRadius: 8, fontSize: 13, fontWeight: 800, cursor: "pointer", fontFamily: "inherit",
+                    border: `1px solid ${view === t[0] ? C.acc : C.brd}`, background: view === t[0] ? "rgba(9,105,218,.12)" : C.sur, color: view === t[0] ? C.acc : C.tx2 } }, t[1]))),
         React.createElement(Card, null,
             // เลือกปีก่อน แล้วค่อยเลือกเดือนในปีนั้น — ดูย้อนหลังได้ไม่จำกัดจำนวนปี
             // (เดิมโชว์แค่ 12 เดือนล่าสุด พอใช้ข้ามปีเดือนเก่าจะหลุดหายไปจากรายการ)
@@ -7269,11 +7688,12 @@ function SupplyCostPage({ issueHist, recvHist, materials, priceMap, lotPriceMap 
                 React.createElement("span", { style: { fontSize: 12, fontWeight: 700, color: C.tx2, marginLeft: 8, marginRight: 3 } }, "เดือน"),
                 months.filter(m => m.slice(0, 4) === year).map(m => chip(mon === m, monLbl(m), () => setMon(m), m)),
                 chip(mon === "", "ทุกเดือน (ทั้งหมด)", () => setMon(""), "_all")),
-            React.createElement("div", { style: { padding: "10px 14px", display: "flex", gap: 7, flexWrap: "wrap", alignItems: "center" } },
+            view === "cost" && React.createElement("div", { style: { padding: "10px 14px", display: "flex", gap: 7, flexWrap: "wrap", alignItems: "center" } },
                 React.createElement("span", { style: { fontSize: 12, fontWeight: 700, color: C.tx2, marginRight: 3 } }, "ประเภท"),
                 chip(typ === "", "ทุกประเภท", () => setTyp(""), "_t"),
                 ["GAS", "OIL", "CHEM", "BOX"].map(t => chip(typ === t, TYPE_LBL[t], () => setTyp(typ === t ? "" : t), t)))),
-        React.createElement(Card, null,
+        view === "dept" && React.createElement(SupplyDeptView, { rows: supRows, matOf: matOf, priceOf: priceOf, qtyOf: qtyOf, mon: mon, monLbl: monLbl }),
+        view === "cost" && React.createElement(Card, null,
             React.createElement("div", { style: { padding: "16px 22px", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 14 } },
                 React.createElement("div", { style: { fontSize: 13, fontWeight: 800, color: C.tx } }, "📅 " + monLbl(mon) + (typ ? " · เฉพาะ" + TYPE_LBL[typ] : "")),
                 React.createElement(Btn, { v: "success", onClick: dl }, "📊 ดึง Excel ส่งบัญชี")),
@@ -7296,7 +7716,7 @@ function SupplyCostPage({ issueHist, recvHist, materials, priceMap, lotPriceMap 
                             React.createElement("div", { style: { fontSize: 11.5, color: C.tx2, marginTop: 3 } }, "ส่วนต่าง ซื้อ − ใช้"))
                     ];
                 })())),
-        cur.rows.length === 0
+        view !== "cost" ? null : cur.rows.length === 0
             ? React.createElement(Card, null, React.createElement("div", { style: { padding: 30, textAlign: "center", color: C.tx2, fontSize: 13, lineHeight: 1.8 } },
                 "ยังไม่มีการซื้อเข้าหรือเบิกใช้ใน" + monLbl(mon) + (typ ? " ประเภท" + TYPE_LBL[typ] : ""),
                 React.createElement("br"), "ลองเลือกเดือนอื่น หรือดู \"ทุกเดือน\""))
@@ -7348,7 +7768,7 @@ function SupplyCostPage({ issueHist, recvHist, materials, priceMap, lotPriceMap 
                             React.createElement("td", { style: { borderTop: `2px solid ${C.brd}` } }),
                             React.createElement("td", { style: { padding: "11px 13px", textAlign: "right", fontFamily: "monospace", fontWeight: 800, color: "#1a7f37", borderTop: `2px solid ${C.brd}`, whiteSpace: "nowrap" } }, fmtQty(cur.total, 2)),
                             React.createElement("td", { colSpan: 2, style: { borderTop: `2px solid ${C.brd}` } })))))),
-        noPrice.length > 0 && React.createElement("div", { style: { background: "rgba(210,153,34,.1)", border: "1px solid rgba(210,153,34,.35)", borderRadius: 8, padding: "10px 14px", fontSize: 12, color: "#9a6700", lineHeight: 1.7 } },
+        view === "cost" && noPrice.length > 0 && React.createElement("div", { style: { background: "rgba(210,153,34,.1)", border: "1px solid rgba(210,153,34,.35)", borderRadius: 8, padding: "10px 14px", fontSize: 12, color: "#9a6700", lineHeight: 1.7 } },
             React.createElement("strong", null, "⚠️ มี " + noPrice.length + " รายการที่ยังไม่ได้ตั้งราคา/หน่วย"),
             " — ยอดรวมจึงยังไม่ครบ: ", noPrice.map(x => x.m.name).join(", "),
             React.createElement("br"), "ตั้งได้ที่ ตั้งค่า → จัดการ Material → แก้ไขรายการนั้น → ช่องราคา"));
@@ -9151,7 +9571,7 @@ function MasterDataPage({ master, setMaster, toast }) {
 // เหตุผลที่ต้องมี: 04/11/2026 มีการจ่ายของ 6 ใบที่ตัดสต๊อกสำเร็จแต่เขียนประวัติไม่สำเร็จ
 // แล้วไม่มีกลไกใดแจ้งเตือน กว่าจะรู้ก็ข้ามวัน หน้านี้ทำให้รู้ได้ภายในไม่กี่นาที
 // ════════════════════════════════════════════════════════════
-function HealthCheckPage({ materials, lots, issueHist, requests }) {
+function HealthCheckPage({ materials, lots, issueHist, requests, ngReturns }) {
     const [running, setRunning] = useState(false);
     const [res, setRes] = useState(null);
     const num = v => Math.round((parseFloat(v) || 0) * 100) / 100;
@@ -9234,11 +9654,15 @@ function HealthCheckPage({ materials, lots, issueHist, requests }) {
                     if (/^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(k)) return;
                     const a = byLot[k];
                     const used = histIdx[full + "||" + k] || { pcs: 0, kgs: 0, coil: 0 };
-                    const shouldP = a.p - used.pcs, shouldC = a.c - used.coil;
+                    // คืน/เคลม NG ก็เป็นของออกที่มีใบรองรับ ต้องหักด้วย
+                    const ngP = { pcs: 0, coil: 0 };
+                    (ngReturns || []).forEach(r => { if (r && r.matId === m.id && String(r.lotNo || "") === k && ngCountsAsOut(r, (lots || {})[m.id])) {
+                        ngP.pcs += parseFloat(r.pcs) || 0; ngP.coil += parseFloat(r.coil) || 0; } });
+                    const shouldP = a.p - used.pcs - ngP.pcs, shouldC = a.c - used.coil - ngP.coil;
                     const bad = (a.p > 0 && Math.abs(shouldP - a.rp) > 0.5)
-                            ? ("รับ " + num(a.p) + " − จ่าย " + num(used.pcs) + " ควรเหลือ " + num(shouldP) + " ชิ้น แต่ระบบขึ้น " + num(a.rp))
+                            ? ("รับ " + num(a.p) + " − จ่าย " + num(used.pcs) + (ngP.pcs ? " − คืน NG " + num(ngP.pcs) : "") + " ควรเหลือ " + num(shouldP) + " ชิ้น แต่ระบบขึ้น " + num(a.rp))
                         : (a.c > 0 && Math.abs(shouldC - a.rc) > 0.01)
-                            ? ("รับ " + num(a.c) + " − จ่าย " + num(used.coil) + " ควรเหลือ " + num(shouldC) + " coil แต่ระบบขึ้น " + num(a.rc)) : "";
+                            ? ("รับ " + num(a.c) + " − จ่าย " + num(used.coil) + (ngP.coil ? " − คืน NG " + num(ngP.coil) : "") + " ควรเหลือ " + num(shouldC) + " coil แต่ระบบขึ้น " + num(a.rc)) : "";
                     if (!bad) return;
                     if (a.newest < cutoff) oldMismatch++;
                     else mismatch.push({ mat: full, lot: k, txt: bad });
