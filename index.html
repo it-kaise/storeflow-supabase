@@ -102,6 +102,10 @@ async function saveMasterData(master) {
 // Supabase ส่งข้อมูลให้ครั้งละไม่เกิน 1,000 แถว ถ้าดึงรวดเดียวแล้วข้อมูลเกิน 1,000
 // แถวที่เหลือจะหายเงียบๆ (เคยทำให้สต๊อกของ lot ใหม่ขึ้นเป็น 0 ทั้งที่มีของจริง)
 // build ต้องคืน query ใหม่ทุกครั้ง เพราะ query เดิมใช้ .range ซ้ำไม่ได้
+// ⚠️ ทุกคำสั่งที่เรียกผ่าน selectAll ต้องเรียงด้วยคอลัมน์ที่ไม่ซ้ำ (id) ปิดท้ายเสมอ (Pradit 23/12/2026)
+// ดึงทีละ 1,000 แถวด้วย range — ถ้าเรียงด้วยวันที่อย่างเดียว แถววันเดียวกันตรงรอยต่อหน้าจะสลับลำดับได้ทุกครั้งที่ขอ
+// ผล: บางแถวมาซ้ำ 2 ครั้ง บางแถวหายไปเลย (เจอจริง: sf_lots 31 แถวหาย/31 แถวซ้ำต่อการโหลด — SUS Ø14.0x0.8x4000 (BOI) ไม่มีลอต, Ø8.0x0.8x4050 (BOI) ลอตซ้ำ 10 เส้น)
+// กันซ้ำอีกชั้น: ถ้าแถวมี id ซ้ำ ให้เก็บแถวแรกแถวเดียว
 async function selectAll(build) {
     const PAGE = 1000;
     let from = 0, out = [];
@@ -112,12 +116,33 @@ async function selectAll(build) {
         if (!data || data.length < PAGE) break;
         from += PAGE;
     }
+    const seen = new Set();
+    const rawN = out.length;
+    out = out.filter(r => { const k = r && r.id; if (k == null) return true; if (seen.has(k)) return false; seen.add(k); return true; });
+    // ── ตรวจตัวเองทุกครั้งที่โหลด: จำนวนแถวที่ได้ต้องเท่ากับจำนวนในฐานข้อมูล และต้องไม่มีแถวซ้ำ ──
+    // ไม่ตรง = ยอดบนจออาจผิด -> ขึ้นแถบเตือนแดง (ห้ามแสดงยอดผิดแบบเงียบ ๆ อีก · Pradit 23/12/2026)
+    try {
+        const _q = build();
+        const _tbl = (_q && _q.url && _q.url.pathname || "").split("/").pop();
+        if (_tbl) {
+            const { count, error: cErr } = await sb.from(_tbl).select('id', { count: 'exact', head: true });
+            if (!cErr && count != null) mcsLoadCheck(_tbl, { got: out.length, dup: rawN - out.length, db: count });
+        }
+    } catch (e) { console.warn("load check failed:", e); }
     return { data: out, error: null };
+}
+// ผลตรวจการโหลดล่าสุดของแต่ละตาราง — ข้อมูลเพิ่ม/ลบระหว่างโหลด (ต่างกันไม่เกิน 3 แถวและไม่มีซ้ำ) ถือว่าปกติ
+const MCS_LOAD_ISSUES = {};
+function mcsLoadCheck(tbl, r) {
+    const off = r.dup > 0 || Math.abs(r.got - r.db) > 3;
+    if (off) { MCS_LOAD_ISSUES[tbl] = { ...r, at: new Date() }; console.error("⛔ โหลดข้อมูลไม่ครบ/ซ้ำ:", tbl, r); }
+    else delete MCS_LOAD_ISSUES[tbl];
+    try { window.dispatchEvent(new CustomEvent("mcs-load-check")); } catch (e) { }
 }
 // โหลด Lots (แยกตาม material_id)
 async function loadLots() {
     try {
-        const { data, error } = await selectAll(() => sb.from('sf_lots').select('*').order('lot_date', { ascending: true }));
+        const { data, error } = await selectAll(() => sb.from('sf_lots').select('*').order('lot_date', { ascending: true }).order('id', { ascending: true }));
         if (error) throw error;
         
         // ตรวจว่าตารางมีคอลัมน์หน่วยเมตรแล้วหรือยัง (เพิ่มภายหลังได้โดยไม่ต้องแก้โค้ด)
@@ -1363,7 +1388,11 @@ function LotDetailModal({ open, onClose, mat, lots, setLots, master, onNG, logAu
                 React.createElement("strong", { style: { color: "#0969da" } }, "\u25B6 NEXT"),
                 " = Lot \u0E16\u0E31\u0E14\u0E44\u0E1B\u0E17\u0E35\u0E48\u0E08\u0E30\u0E08\u0E48\u0E32\u0E22\u0E2D\u0E2D\u0E01"),
             React.createElement("div", { style: { overflowY: "auto", flex: 1 } }, ml.length === 0
-                ? React.createElement("div", { style: { padding: 32, textAlign: "center", color: "#57606a", fontSize: 12 } }, "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E21\u0E35\u0E02\u0E49\u0E2D\u0E21\u0E39\u0E25 Lot")
+                ? React.createElement("div", { style: { padding: "36px 24px", textAlign: "center", color: "#57606a", fontSize: 14, lineHeight: 1.8 } },
+                    React.createElement("div", { style: { fontSize: 16, fontWeight: 800, color: "#1f2328" } }, "ยังไม่มี Lot ของวัตถุดิบนี้"),
+                    "ยังไม่เคยรับของเข้าคลัง หรือลอตถูกลบไปแล้ว — ตอนนี้มีแต่ข้อมูลในทะเบียนวัตถุดิบ",
+                    React.createElement("br"),
+                    "ถ้ามีของอยู่จริง ให้รับเข้าที่เมนู 📥 รับวัตถุดิบ · ดูประวัติเลข Lot ได้ที่ เช็คสต๊อกด่วน → 🔎 ค้นหา Lot")
                 : React.createElement("table", { style: { width: "100%", borderCollapse: "collapse", fontSize: 13 } },
                     React.createElement("thead", { style: { position: "sticky", top: 0, zIndex: 1 } },
                         React.createElement("tr", { style: { background: "#e6eaef" } }, ["FIFO", "Lot No.", "วันที่รับ", "PO No.", "Invoice", "฿/หน่วย",
@@ -2030,7 +2059,7 @@ function StoreFlow() {
                 console.log('🔄 กำลังโหลดข้อมูลจาก Supabase...');
                 
                 // โหลด Users
-                const { data: usersData, error: usersError } = await selectAll(() => sb.from('sf_users').select('*'));
+                const { data: usersData, error: usersError } = await selectAll(() => sb.from('sf_users').select('*').order('id', { ascending: true }));
                 if (usersError) throw usersError;
                 // แปลงชื่อคอลัมน์จาก snake_case เป็น camelCase
                 setUsers((usersData || []).map(u => ({
@@ -2078,7 +2107,7 @@ function StoreFlow() {
                 }
                 
                 // โหลด Materials
-                const { data: matsData, error: matsError } = await selectAll(() => sb.from('sf_materials').select('*'));
+                const { data: matsData, error: matsError } = await selectAll(() => sb.from('sf_materials').select('*').order('id', { ascending: true }));
                 if (matsError) throw matsError;
                 const matsMapped = (matsData || []).map(m => matFromDb(m));
                 setMaterials(matsMapped);
@@ -2093,13 +2122,13 @@ function StoreFlow() {
                 console.log('✅ โหลด Lots:', lotCount, 'lots');
                 
                 // โหลด Requests
-                const { data: reqsData, error: reqsError } = await selectAll(() => sb.from('sf_requests').select('*').order('request_date', { ascending: false }));
+                const { data: reqsData, error: reqsError } = await selectAll(() => sb.from('sf_requests').select('*').order('request_date', { ascending: false }).order('id', { ascending: false }));
                 if (reqsError) throw reqsError;
                 setRequests((reqsData || []).map(reqFromDb));
                 console.log('✅ โหลด Requests:', reqsData?.length || 0, 'ใบเบิก');
                 
                 // โหลด Issue History
-                const { data: issueData, error: issueError } = await selectAll(() => sb.from('sf_issuehist').select('*').order('issue_date', { ascending: false }).order('created_at', { ascending: false }));
+                const { data: issueData, error: issueError } = await selectAll(() => sb.from('sf_issuehist').select('*').order('issue_date', { ascending: false }).order('created_at', { ascending: false }).order('id', { ascending: false }));
                 if (issueError) throw issueError;
                 ISSUEHIST_HAS_TEMPER = (issueData || []).some(h => Object.prototype.hasOwnProperty.call(h, 'temper'));
                 ISSUEHIST_HAS_M = (issueData || []).some(h => Object.prototype.hasOwnProperty.call(h, 'm'));
@@ -2126,7 +2155,7 @@ function StoreFlow() {
                 console.log('✅ โหลด Issue History:', issueData?.length || 0, 'รายการ');
                 
                 // โหลด Receive History
-                const { data: recvData, error: recvError } = await selectAll(() => sb.from('sf_recvhist').select('*').order('receive_date', { ascending: false }).order('created_at', { ascending: false }));
+                const { data: recvData, error: recvError } = await selectAll(() => sb.from('sf_recvhist').select('*').order('receive_date', { ascending: false }).order('created_at', { ascending: false }).order('id', { ascending: false }));
                 if (recvError) throw recvError;
                 RECVHIST_HAS_TEMPER = (recvData || []).some(h => Object.prototype.hasOwnProperty.call(h, 'temper'));
                 RECVHIST_HAS_M = (recvData || []).some(h => Object.prototype.hasOwnProperty.call(h, 'm'));
@@ -2190,6 +2219,14 @@ function StoreFlow() {
                    : "🛡️ ดาวน์โหลดไฟล์สำรองแล้ว (เก็บในเครื่องไม่ได้: " + r.why + ")", "info");
     }, [isLoading, isRestoring, materials.length, requests.length, canEditStock]);
 
+    // แถบเตือนเมื่อโหลดข้อมูลไม่ครบ/ซ้ำ (ดู selectAll)
+    const [loadIssues, setLoadIssues] = useState({});
+    useEffect(() => {
+        const on = () => setLoadIssues({ ...MCS_LOAD_ISSUES });
+        window.addEventListener("mcs-load-check", on);
+        on();
+        return () => window.removeEventListener("mcs-load-check", on);
+    }, []);
     const [modal, setModal] = useState(null);
     const [historyModal, setHistoryModal] = useState(null);
     const [pendingApId, setPendingApId] = useState(null);
@@ -2221,8 +2258,8 @@ function StoreFlow() {
             try {
                 const [lotsData, reqsRes, matsRes] = await Promise.all([
                     loadLots(),
-                    selectAll(() => sb.from('sf_requests').select('*').order('request_date', { ascending: false })),
-                    selectAll(() => sb.from('sf_materials').select('*'))
+                    selectAll(() => sb.from('sf_requests').select('*').order('request_date', { ascending: false }).order('id', { ascending: false })),
+                    selectAll(() => sb.from('sf_materials').select('*').order('id', { ascending: true }))
                 ]);
                 setLots(lotsData);
                 if (!reqsRes.error) setRequests((reqsRes.data || []).map(reqFromDb));
@@ -3583,12 +3620,12 @@ function StoreFlow() {
                 page === "healthcheck" && canEditSettings && React.createElement(HealthCheckPage, { materials: materials, lots: lots, issueHist: issueHist, requests: requests, ngReturns: ngReturns }),
                 page === "ngreturn" && canEditStock && React.createElement(NgReturnPage, { ngReturns: ngReturns, materials: materials, onSave: saveNgReturns, currentUser: currentUser, toast: toast, onReceive: receiveReplacementStock, onEditRep: editReplacementStock, onRemoveRep: removeReplacementStock, onInvoiceIn: ngInvoiceArrived, onInvoiceUndo: ngInvoiceUndo,
                     repInvOf: (rec, rep) => { const x = repRecvRow(rec, rep); return x ? recvInvReal(x) : ""; }, onSetRepInv: setReplacementInv }),
-                page === "history" && React.createElement(HistPage, { issueHist: issueHist, setIssueHist: canEditStock ? setIssueHist : null, recvHist: recvHist, setRecvHist: canEditStock ? setRecvHist : null, lots: lots, setLots: setLots, materials: materials, ngReturns: ngReturns, saveNgReturns: saveNgReturns, toast: toast, logAudit: logAudit, lotPriceMap: lotPriceMap, onSaveLotPrice: canEditStock ? saveLotPrice : null, onSaveLotPricesBulk: canEditStock ? saveLotPricesBulk : null, dnMap: dnMap, onSaveDnBulk: canEditStock ? saveDnBulk : null, group: "raw" }),
+                page === "history" && React.createElement(HistPage, { requests: requests, setRequests: setRequests, issueHist: issueHist, setIssueHist: canEditStock ? setIssueHist : null, recvHist: recvHist, setRecvHist: canEditStock ? setRecvHist : null, lots: lots, setLots: setLots, materials: materials, ngReturns: ngReturns, saveNgReturns: saveNgReturns, toast: toast, logAudit: logAudit, lotPriceMap: lotPriceMap, onSaveLotPrice: canEditStock ? saveLotPrice : null, onSaveLotPricesBulk: canEditStock ? saveLotPricesBulk : null, dnMap: dnMap, onSaveDnBulk: canEditStock ? saveDnBulk : null, group: "raw" }),
                 (page === "monthend" || page === "supplymonthend") && canViewReports && React.createElement(MonthEndPage, { key: page, materials: materials, lots: lots, issueHist: issueHist, recvHist: recvHist, ngReturns: ngReturns, group: page === "supplymonthend" ? "supply" : "raw",
                     monthClose: monthClose, onCloseMonth: closeMonthSnap, onReopenMonth: reopenMonthSnap,
                     canClose: role === "admin" || role === "store", canReopen: role === "admin", userName: (currentUser && currentUser.name) || "" }),
                 page === "supplycost" && canViewReports && React.createElement(SupplyCostPage, { issueHist: issueHist, recvHist: recvHist, materials: materials, priceMap: priceMap, lotPriceMap: lotPriceMap }),
-                page === "supplyhist" && canViewReports && React.createElement(HistPage, { issueHist: issueHist, priceMap: priceMap, setIssueHist: canEditStock ? setIssueHist : null, recvHist: recvHist, setRecvHist: canEditStock ? setRecvHist : null, lots: lots, setLots: setLots, materials: materials, ngReturns: ngReturns, saveNgReturns: saveNgReturns, toast: toast, logAudit: logAudit, lotPriceMap: lotPriceMap, onSaveLotPrice: canEditStock ? saveLotPrice : null, onSaveLotPricesBulk: canEditStock ? saveLotPricesBulk : null, dnMap: dnMap, onSaveDnBulk: canEditStock ? saveDnBulk : null, group: "supply" }),
+                page === "supplyhist" && canViewReports && React.createElement(HistPage, { requests: requests, setRequests: setRequests, issueHist: issueHist, priceMap: priceMap, setIssueHist: canEditStock ? setIssueHist : null, recvHist: recvHist, setRecvHist: canEditStock ? setRecvHist : null, lots: lots, setLots: setLots, materials: materials, ngReturns: ngReturns, saveNgReturns: saveNgReturns, toast: toast, logAudit: logAudit, lotPriceMap: lotPriceMap, onSaveLotPrice: canEditStock ? saveLotPrice : null, onSaveLotPricesBulk: canEditStock ? saveLotPricesBulk : null, dnMap: dnMap, onSaveDnBulk: canEditStock ? saveDnBulk : null, group: "supply" }),
                 page === "users" && canManageUsers && React.createElement(UsersPage, { users: users, setUsers: setUsers, currentUser: currentUser, toast: toast, materials: materials }),
                 // จัดการ Material = วัตถุดิบเท่านั้น · จัดการรายการวัสดุสิ้นเปลือง = วัสดุสิ้นเปลืองเท่านั้น (หน้าเดียวกัน แยกข้อมูล)
                 (page === "matmaster" || page === "supplymatmaster") && canEditSettings && React.createElement(MatPage, { key: page, group: page === "supplymatmaster" ? "supply" : "raw", materials: page === "supplymatmaster" ? supMats : rawMats, setMaterials: setMaterials, filter: page === "supplymatmaster" ? supMmFilter : mmFilter, setFilter: page === "supplymatmaster" ? setSupMmFilter : setMmFilter, master: page === "supplymatmaster" ? supMaster : rawMaster, onAdd: () => { setMmForm(page === "supplymatmaster" ? { ...emptyMm(), type: (supMaster.matTypes[0] || {}).code || "", unit: "KGS", minStock: "" } : emptyMm()); setMmErrors({}); setMmFromPartNo(false); setModal("mat"); }, onEdit: m => { setMmErrors({}); setMmFromPartNo(false); setMmForm({ editId: m.id, type: m.type, name: m.name, partNo: m.partNo, size: m.size, temper: m.temper, maker: m.maker, makerNew: "", extraMakers: m.extraMakers || [], customers: m.customers || [], unit: m.unit, kpp: m.kpp || "", minStock: m.minStock || 100, remark: m.remark || "", productPartNos: m.productPartNos || [] }); setModal("mat"); }, onAddSize: m => { setMmErrors({}); setMmFromPartNo(false); setMmForm({ editId: "", type: m.type, name: m.name, partNo: m.partNo, size: "", temper: m.temper, maker: m.maker, makerNew: "", customers: [], unit: m.unit, kpp: m.kpp || "", minStock: m.minStock || 100, remark: "", productPartNos: [] }); setModal("mat"); toast(`ℹ️ เพิ่ม Size ใหม่สำหรับ ${m.name}`, "info"); }, onToggle: async id => {
@@ -3705,6 +3742,13 @@ function StoreFlow() {
 
                     } }),
                 page === "emailsettings" && canEditSettings && React.createElement(EmailPage, null))),
+        Object.keys(loadIssues).length > 0 && React.createElement("div", { style: { position: "fixed", top: 0, left: 0, right: 0, zIndex: 9998, background: "#cf222e", color: "#fff", padding: "10px 16px", fontSize: 13.5, fontWeight: 700, display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", boxShadow: "0 2px 10px rgba(0,0,0,.25)" } },
+            React.createElement("span", { style: { flex: 1, minWidth: 240, lineHeight: 1.5 } },
+                "⛔ ข้อมูลโหลดมาไม่ครบหรือซ้ำ — ยอดบนจออาจไม่ถูกต้อง ห้ามจ่าย/แก้สต๊อกจนกว่าจะโหลดใหม่ · ",
+                Object.entries(loadIssues).map(([t, r]) => ({ sf_lots: "ลอต", sf_issuehist: "ประวัติเบิก", sf_recvhist: "ประวัติรับ", sf_materials: "วัตถุดิบ", sf_requests: "ใบเบิก", sf_users: "ผู้ใช้" }[t] || t)
+                    + " โหลดได้ " + r.got + " / ในฐานข้อมูล " + r.db + (r.dup ? " (ซ้ำ " + r.dup + ")" : "")).join(" · ")),
+            React.createElement("button", { onClick: () => window.location.reload(), style: { background: "#fff", color: "#cf222e", border: "none", borderRadius: 6, padding: "6px 14px", fontWeight: 800, cursor: "pointer", fontFamily: "inherit" } }, "🔄 โหลดใหม่"),
+            React.createElement("span", { style: { fontSize: 12, fontWeight: 600, opacity: .9 } }, "ถ้าโหลดใหม่แล้วยังขึ้น แจ้งผู้ดูแลระบบ")),
         isRestoring && React.createElement("div", { style: { position: "fixed", inset: 0, background: "rgba(0,0,0,.75)", zIndex: 9999, display: "flex", alignItems: "center", justifyContent: "center" } },
             React.createElement("div", { style: { background: "#fff", border: "1px solid #1b1f24", borderRadius: 10, padding: "26px 34px", textAlign: "center", minWidth: 340 } },
                 React.createElement("div", { style: { fontSize: 30, marginBottom: 8 } }, "🛡️"),
@@ -6945,11 +6989,11 @@ function StkPage({ materials, lots, filter, setFilter, master, goto, onLotDetail
                                     const active = ml.filter(l => (l.rem_kgs || 0) > 0 || (l.rem_pcs || 0) > 0 || (l.rem_coil || 0) > 0 || (l.rem_m || 0) > 0).length;
                                     const hist = ml.filter(l => (l.kgs || 0) > 0 || (l.pcs || 0) > 0 || (l.coil || 0) > 0 || (l.m || 0) > 0).length;
                                     // \u0E21\u0E35\u0E02\u0E2D\u0E07 = \u0E1B\u0E38\u0E48\u0E21\u0E2A\u0E35\u0E19\u0E49\u0E33\u0E40\u0E07\u0E34\u0E19\u0E15\u0E32\u0E21\u0E40\u0E14\u0E34\u0E21 | \u0E2B\u0E21\u0E14\u0E41\u0E25\u0E49\u0E27 = \u0E1B\u0E38\u0E48\u0E21\u0E2A\u0E35\u0E08\u0E32\u0E07\u0E25\u0E07\u0E41\u0E15\u0E48\u0E22\u0E31\u0E07\u0E2D\u0E48\u0E32\u0E19\u0E2D\u0E2D\u0E01 \u0E01\u0E14\u0E14\u0E39\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34\u0E44\u0E14\u0E49
-                                    return React.createElement(Btn, { v: active ? "accent" : "ghost", sz: "xs", onClick: () => onLotDetail(m), disabled: !ml.length,
+                                    return React.createElement(Btn, { v: active ? "accent" : "ghost", sz: "xs", onClick: () => onLotDetail(m),
                                         style: active ? {} : { color: "#57606a", background: "#f6f8fa", border: "1px solid " + C.brd },
                                         title: active ? active + " Lot \u0E17\u0E35\u0E48\u0E22\u0E31\u0E07\u0E21\u0E35\u0E02\u0E2D\u0E07" : (hist ? "\u0E02\u0E2D\u0E07\u0E2B\u0E21\u0E14\u0E41\u0E25\u0E49\u0E27 \u2014 \u0E01\u0E14\u0E14\u0E39\u0E1B\u0E23\u0E30\u0E27\u0E31\u0E15\u0E34 " + hist + " Lot \u0E17\u0E35\u0E48\u0E40\u0E04\u0E22\u0E23\u0E31\u0E1A\u0E40\u0E02\u0E49\u0E32" : "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E21\u0E35\u0E02\u0E49\u0E2D\u0E21\u0E39\u0E25 Lot") },
                                         active ? "\uD83D\uDD22 " + active + " Lot"
-                                            : (hist ? "\uD83D\uDD22 " + hist + " Lot (\u0E2B\u0E21\u0E14)" : "\u2014"));
+                                            : (hist ? "\uD83D\uDD22 " + hist + " Lot (\u0E2B\u0E21\u0E14)" : (ml.length ? "\uD83D\uDD22 " + ml.length + " Lot" : "🔢 ไม่มี Lot")));
                                 })()));
                     }))))));
 }
@@ -8259,7 +8303,7 @@ function SupplyCostPage({ issueHist, recvHist, materials, priceMap, lotPriceMap 
 // ════════════════════════════════════════════════════════════
 // HISTORY PAGE
 // ════════════════════════════════════════════════════════════
-function HistPage({ issueHist, setIssueHist, recvHist, setRecvHist, lots, setLots, materials, ngReturns, saveNgReturns, toast, logAudit, lotPriceMap, priceMap, onSaveLotPrice, onSaveLotPricesBulk, dnMap, onSaveDnBulk, group }) {
+function HistPage({ requests, setRequests, issueHist, setIssueHist, recvHist, setRecvHist, lots, setLots, materials, ngReturns, saveNgReturns, toast, logAudit, lotPriceMap, priceMap, onSaveLotPrice, onSaveLotPricesBulk, dnMap, onSaveDnBulk, group }) {
     // แยกประวัติ 2 คลังออกจากกัน — ส่ง materials มาทั้งหมดเพื่อให้เทียบชื่อได้ แล้วค่อยกรองตามกลุ่ม
     // (ห้ามกรอง array ก่อนส่งเข้ามา เพราะปุ่มแก้ไข/ลบ อ้างอิงลำดับแถวในชุดเต็ม)
     const supNameSet = {};
@@ -8580,6 +8624,7 @@ function HistPage({ issueHist, setIssueHist, recvHist, setRecvHist, lots, setLot
                 if (_ih.length) toast("⚠️ ย้ายลอตแล้ว แต่ไม่ได้ย้ายประวัติเบิก " + _ih.length + " ใบ — ตัวเดิมยังมี Lot เลขเดียวกันอีก แจ้งผู้ดูแลให้ตรวจ", "err");
             } else {
                 const _ids = _ih.map(h => h._dbId).filter(Boolean);
+                let _ihOk = !_ids.length;
                 if (_ih.length && _ids.length !== _ih.length) toast("⚠️ ประวัติเบิกบางใบยังไม่มีรหัสในเครื่อง — กด Ctrl+Shift+R แล้วตรวจ Lot นี้อีกครั้ง", "err");
                 if (_ids.length) {
                     const ihPatch = { material_name: newName, maker: newMaker };
@@ -8587,6 +8632,7 @@ function HistPage({ issueHist, setIssueHist, recvHist, setRecvHist, lots, setLot
                     const { error: ihErr } = await sb.from('sf_issuehist').update(ihPatch).in('id', _ids);
                     if (ihErr) toast("❌ ย้ายประวัติเบิกไม่สำเร็จ: " + ihErr.message + " — แจ้งผู้ดูแล", "err");
                     else {
+                        _ihOk = true;
                         const _idSet = new Set(_ids);
                         setIssueHist(h => h.map(x => _idSet.has(x._dbId) ? { ...x, name: newName, maker: newMaker, temper: newTemper || x.temper } : x));
                         if (logAudit) logAudit("สต๊อก", "ย้ายประวัติเบิกตามลอต", `Lot ${oldLotNo} : ${_ids.length} ใบ (${_ih.map(h => h.reqId || "-").join(", ")}) · ${oldR.name} → ${newName}`);
@@ -8600,6 +8646,36 @@ function HistPage({ issueHist, setIssueHist, recvHist, setRecvHist, lots, setLot
                         return { ...r, matId: toMatId, name: movedMat.name, size: movedMat.size, maker: movedMat.maker, temper: movedMat.temper || "" };
                     });
                     if (_ngT) await saveNgReturns(_ngUp);
+                }
+                // ใบเบิกที่จ่ายจากลอตนี้ — บรรทัดของวัตถุดิบเดิมต้องชี้ตัวใหม่ด้วย (Pradit 23/12/2026)
+                // หน้าใบเบิก/ใบพิมพ์จับคู่ "จ่ายจริง" กับบรรทัดด้วยชื่อวัตถุดิบ ถ้าไม่แก้ จะขึ้นจ่ายจริงไม่ครบ/ขาด (เคย: REQ-2026-0508-R02)
+                //  - ใบนั้นไม่เหลือรายการจ่ายของวัตถุดิบเดิมแล้ว -> ทุกบรรทัดของวัตถุดิบเดิมย้ายไปตัวใหม่
+                //  - ยังเหลือ (ใบเดียวจ่ายหลายลอต) -> ย้ายเฉพาะบรรทัดที่จำนวนขอ = จำนวนที่ย้าย และต้องเจอบรรทัดเดียว ไม่งั้นแจ้งให้ตรวจ
+                if (_ihOk && requests && setRequests) {
+                    const _movedIds = new Set(_ids);
+                    const _fld = u => { const x = String(u || "PCS").toUpperCase(); return x === "KGS" ? "kgs" : x.indexOf("COIL") === 0 ? "coil" : x === "M" ? "m" : "pcs"; };
+                    const _byReq = {};
+                    _ih.forEach(h => { if (h.reqId) (_byReq[h.reqId] = _byReq[h.reqId] || []).push(h); });
+                    const _unsure = [];
+                    for (const rid of Object.keys(_byReq)) {
+                        const rq = requests.find(x => x.id === rid);
+                        if (!rq) continue;
+                        const lines = (rq.items || []).map((it, i) => ({ it: it, i: i })).filter(x => x.it.matId === fromId || (!x.it.matId && x.it.name === oldR.name));
+                        if (!lines.length) continue;
+                        const stillOld = (issueHist || []).some(h => h.reqId === rid && h.name === oldR.name && !_movedIds.has(h._dbId));
+                        let pick = lines;
+                        if (stillOld) {
+                            pick = lines.filter(x => { const f = _fld(x.it.unit); const mq = _byReq[rid].reduce((s, h) => s + (parseFloat(h[f]) || 0), 0); return Math.abs((parseFloat(x.it.qty) || 0) - mq) < 0.001; });
+                            if (pick.length !== 1) { _unsure.push(rid); continue; }
+                        }
+                        const pickSet = new Set(pick.map(p => p.i));
+                        const newItems = (rq.items || []).map((it, i) => pickSet.has(i) ? { ...it, matId: toMatId, name: newName, maker: newMaker, temper: movedMat.temper || it.temper, partNo: movedMat.partNo || it.partNo } : it);
+                        const { error: rqErr } = await sb.from('sf_requests').update({ items: newItems }).eq('id', rid);
+                        if (rqErr) { _unsure.push(rid); continue; }
+                        setRequests(rs => rs.map(x => x.id === rid ? { ...x, items: newItems } : x));
+                        if (logAudit) logAudit("ใบเบิก", "แก้บรรทัดตามลอตที่ย้าย", `${rid} · บรรทัด ${pick.map(p => p.i + 1).join(", ")} · ${oldR.name} → ${newName} (Lot ${oldLotNo})`);
+                    }
+                    if (_unsure.length) window.alert("⚠️ ย้ายลอตแล้ว แต่แก้บรรทัดในใบเบิก " + _unsure.join(", ") + " ให้อัตโนมัติไม่ได้\n(ใบเดียวกันมีหลายบรรทัดของวัตถุดิบเดิม และจำนวนไม่ตรงกับที่ย้าย)\n\nแจ้งผู้ดูแลให้แก้บรรทัดในใบเบิก ไม่งั้นใบพิมพ์จะแสดงจ่ายจริงไม่ตรง");
                 }
             }
         }
