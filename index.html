@@ -2207,6 +2207,9 @@ function StoreFlow() {
     const issuingRef = React.useRef(false); // กันกดปุ่มจ่ายรัวจนตัดสต๊อกซ้ำ
     // เลข Lot จริงที่สโตร์จดมาจากของตอนหยิบ (ใช้ทับเลข Lot ในระบบตอนลงประวัติเบิก)
     const [realLots, setRealLots] = useState({});
+    // ข้ามกฎ FIFO รายลอต (ต้องใส่เหตุผล) — { "<ใบเบิก>|<บรรทัด>_<matId>": { reason, lots: { <normLot>: true } } } (Pradit 22/12/2026)
+    // ใช้กรณีลอตเดือนเก่าเป็นของคนละสเปค เช่น SUS304 Ø8.0x0.6x4000 ไม่ขัด/ขัดลบตะเข็บ อยู่ในรายการเดียวกัน
+    const [fifoOver, setFifoOver] = useState({});
     // น้ำหนักจริงที่ชั่งได้ตอนจ่าย (KGS) — ใส่หรือไม่ใส่ก็ได้ ถ้าใส่จะตัดกิโลตามนี้แทนการคำนวณจากสัดส่วนของ lot
     const [realKgs, setRealKgs] = useState({});
     // ── Auto-refresh: ดึงสต๊อก/ใบเบิก/วัตถุดิบล่าสุดทุก 20 วิ ให้หลายคนเห็นตรงกัน
@@ -2622,7 +2625,7 @@ function StoreFlow() {
 
     // 1.7 FIFO ตามเดือน — ห้ามจ่ายลอตเดือนใหม่ ถ้าลอตเดือนเก่ายังเหลือ (เช็คกับสต๊อกล่าสุดอีกรอบ ก่อนเขียนอะไรลงฐานข้อมูล)
     {
-        const fifoBad = fifoMonthCheck(r, liveLots, selectedLots, realLots, materials);
+        const fifoBad = fifoMonthCheck(r, liveLots, selectedLots, realLots, materials, fifoOver);
         if (fifoBad.length > 0) { window.alert(fifoMonthMsg(fifoBad)); return; }
     }
 
@@ -2839,7 +2842,7 @@ function StoreFlow() {
             } catch (e3) { console.error("คืนสถานะใบเบิกไม่สำเร็จ:", e3); }
             try { const fx = await loadLots(); if (fx && Object.keys(fx).length) setLots(fx); } catch (e4) { }
             setModal(null);
-            setSelectedLots({}); setRealLots({}); setRealKgs({});
+            setSelectedLots({}); setRealLots({}); setRealKgs({}); setFifoOver({});
             window.alert("❌ จ่ายไม่สำเร็จ — บันทึกประวัติลงฐานข้อมูลไม่ได้\n\n"
                 + "ใบเบิก: " + r.id + "\n"
                 + "รายการ: " + item.name + "\n"
@@ -2884,6 +2887,16 @@ function StoreFlow() {
         approver: h.approver, issuedBy: h.issued_by
     }));
     setIssueHist(h => [...newHistCamel, ...h]);
+    // บันทึกการจ่ายข้าม FIFO ลงประวัติการแก้ไข (ตรวจย้อนหลังได้ว่าใคร เมื่อไร เพราะอะไร)
+    try {
+        (r.items || []).forEach((it, idx) => {
+            const sk = idx + "_" + it.matId, o = fifoOver[r.id + "|" + sk];
+            if (!o || !o.lots) return;
+            const used = ((selectedLots || {})[sk] || []).filter(x => (parseFloat(x.qty) || 0) > 0 && o.lots[normLot(x.lotNo)]);
+            if (used.length) logAudit("สต๊อก", "จ่ายข้าม FIFO (ระบุเหตุผล)", `${r.id} · ${it.name} · Lot ${used.map(x => x.lotNo + " (" + x.qty + " " + (it.unit || "") + ")").join(", ")} · เหตุผล: ${o.reason || "-"}`);
+        });
+    } catch (e) { console.warn("log fifo override failed:", e); }
+    setFifoOver({});
     toast("📤 จ่ายวัตถุดิบสำเร็จ! ตัดยอด FIFO แล้ว");
     setModal(null);
     setSelectedLots({});
@@ -3797,7 +3810,7 @@ function StoreFlow() {
                         } } }, currentUser ? "✅ ยืนยันการจ่าย + ตัดสต๊อก" : "🔐 Login + จ่าย");
                 })()) }, pendingIsId && isSupplyReq(requests.find(r => r.id === pendingIsId))
             ? React.createElement(SupIssueBody, { req: requests.find(r => r.id === pendingIsId), lots: lots, materials: materials })
-            : pendingIsId && React.createElement(IsBody, { req: requests.find(r => r.id === pendingIsId), lots: lots, selectedLots: selectedLots, setSelectedLots: setSelectedLots, realLots: realLots, setRealLots: setRealLots, realKgs: realKgs, setRealKgs: setRealKgs })),
+            : pendingIsId && React.createElement(IsBody, { req: requests.find(r => r.id === pendingIsId), lots: lots, selectedLots: selectedLots, setSelectedLots: setSelectedLots, realLots: realLots, setRealLots: setRealLots, realKgs: realKgs, setRealKgs: setRealKgs, fifoOver: fifoOver, setFifoOver: setFifoOver })),
         React.createElement(Modal, { open: modal === "mat", onClose: () => { setModal(null); setMmFromPartNo(false); }, title: (isSupplyType(mmForm.type) || (!mmForm.type && (page === "supplymatmaster" || page === "supplyrecv")))
                 ? (mmForm.editId ? "แก้ไขรายการวัสดุสิ้นเปลือง" : "เพิ่มรายการวัสดุสิ้นเปลือง")
                 : (mmForm.editId ? "แก้ไข Material" : (mmFromPartNo ? "เพิ่ม Material ใหม่ (ยังไม่บันทึก)" : "เพิ่ม Material ใหม่")), icon: "\u2699\uFE0F", width: 720, footer: React.createElement(React.Fragment, null,
@@ -6242,14 +6255,17 @@ function lotAvailIn(l, u) {
     return l.rem_pcs || 0;
 }
 // คืนรายการที่ผิดกฎ [] = ผ่าน · รวมทุกบรรทัดของวัตถุดิบเดียวกันในใบ (คนละ W/O แต่ของกองเดียวกัน)
-function fifoMonthCheck(req, lots, selectedLots, realLots, materials) {
+function fifoMonthCheck(req, lots, selectedLots, realLots, materials, fifoOver) {
     const out = [], groups = {};
     ((req && req.items) || []).forEach((it, i) => {
         const mi = (materials || []).find(x => x.id === it.matId);
         const u = it.unit || (mi && mi.unit) || "PCS";
         const gk = it.matId + "|" + u;
-        const g = groups[gk] || (groups[gk] = { it: it, u: u, sel: {}, picks: [] });
+        const g = groups[gk] || (groups[gk] = { it: it, u: u, sel: {}, picks: [], ov: {} });
         const key = `${i}_${it.matId}`;
+        // ลอตที่สโตร์กดข้าม FIFO พร้อมเหตุผลไว้แล้ว (ในใบนี้ บรรทัดนี้) -> ไม่ตรวจ
+        const _ov = (fifoOver || {})[((req && req.id) || "") + "|" + key];
+        if (_ov && _ov.lots) Object.keys(_ov.lots).forEach(k => { g.ov[k] = true; });
         ((selectedLots || {})[key] || []).forEach(x => {
             const q = parseFloat(x.qty) || 0;
             if (q <= 0) return;
@@ -6272,7 +6288,7 @@ function fifoMonthCheck(req, lots, selectedLots, realLots, materials) {
         const seen = {};
         g.picks.forEach(k => {
             const p = per[k];
-            if (!p || !p.mon || seen[k]) return;
+            if (!p || !p.mon || seen[k] || g.ov[k]) return;
             seen[k] = 1;
             const olds = Object.keys(per)
                 .filter(o => per[o].mon && per[o].mon < p.mon && per[o].left - (g.sel[o] || 0) > 0.001)
@@ -6291,7 +6307,7 @@ function fifoMonthMsg(bad) {
             + (b.olds.length > 6 ? "\n      … อีก " + (b.olds.length - 6) + " ลอต" : "")).join("\n\n")
         + "\n\nถ้าของจริงลอตเก่าหมดไปแล้ว แต่ระบบยังมียอด → แจ้งผู้ดูแลระบบให้แก้ยอดลอตก่อน";
 }
-function IsBody({ req, lots, selectedLots, setSelectedLots, realLots, setRealLots, realKgs, setRealKgs }) {
+function IsBody({ req, lots, selectedLots, setSelectedLots, realLots, setRealLots, realKgs, setRealKgs, fifoOver, setFifoOver }) {
     // ช่องพิมพ์ค้นหา Lot แยกตามรายการ — สโตร์พิมพ์เลข Lot ได้เลย ไม่ต้องเลื่อนหาในลิสต์ยาว ๆ
     const [lotQuery, setLotQuery] = useState({});
     // ตัวเลขใหญ่ ๆ ให้เห็นชัดว่าขอเท่าไร เลือกไปแล้วเท่าไร ยังขาดอีกเท่าไร
@@ -6435,9 +6451,11 @@ function IsBody({ req, lots, selectedLots, setSelectedLots, realLots, setRealLot
                 : avail;
             // FIFO ตามเดือน — ลอตเดือนเก่ากว่าที่ยังเหลือ (หลังหักที่เลือกไว้ในบรรทัดนี้) จะล็อกลอตเดือนใหม่กว่าไว้
             const _selQ = k => selList.filter(x => normLot(x.lotNo) === k).reduce((s, x) => s + (parseFloat(x.qty) || 0), 0);
+            const ovKey = req.id + "|" + selKey, ov = (fifoOver || {})[ovKey];
+            const isOv = lot => !!(lot && ov && ov.lots && ov.lots[normLot(lot.lotNo)]);
             const olderLeft = lot => {
                 const m = lotMonthOf(lot && lot.date);
-                if (!m) return [];
+                if (!m || isOv(lot)) return [];
                 return avail.filter(o => { const om = lotMonthOf(o.date); return om && om < m && _availOf(o) - _selQ(normLot(o.lotNo)) > 0.001; });
             };
             const pickLot = lot => {
@@ -6445,8 +6463,13 @@ function IsBody({ req, lots, selectedLots, setSelectedLots, realLots, setRealLot
                 if (!on) {
                     const ol = olderLeft(lot);
                     if (ol.length) {
-                        window.alert(fifoMonthMsg([{ name: it.name, maker: it.maker, lotNo: lot.lotNo, mon: lotMonthOf(lot.date), u: _u,
-                            olds: ol.map(o => ({ lotNo: o.lotNo, mon: lotMonthOf(o.date), left: _availOf(o) - _selQ(normLot(o.lotNo)) })) }]));
+                        // ข้ามได้เฉพาะเมื่อใส่เหตุผล (เช่น คนละสเปค) — ระบบยังตัดสต๊อกจาก Lot ที่เลือกจริง ตัวเลขไม่เพี้ยน
+                        const why = window.prompt(fifoMonthMsg([{ name: it.name, maker: it.maker, lotNo: lot.lotNo, mon: lotMonthOf(lot.date), u: _u,
+                            olds: ol.map(o => ({ lotNo: o.lotNo, mon: lotMonthOf(o.date), left: _availOf(o) - _selQ(normLot(o.lotNo)) })) }])
+                            + "\n\n────────\nถ้าจำเป็นต้องจ่าย Lot นี้จริง (เช่น ของคนละสเปค ขัด/ไม่ขัดตะเข็บ) ให้พิมพ์เหตุผลแล้วกด OK\nระบบจะบันทึกลงประวัติการแก้ไข · ไม่ใส่เหตุผล / กด Cancel = ไม่เลือก Lot นี้", "");
+                        if (!why || !String(why).trim()) return;
+                        if (setFifoOver) setFifoOver(s => ({ ...s, [ovKey]: { reason: String(why).trim(), lots: { ...(((s || {})[ovKey] || {}).lots || {}), [normLot(lot.lotNo)]: true } } }));
+                        toggleLot(selKey, lot, targetQty);
                         return;
                     }
                 }
@@ -6455,6 +6478,10 @@ function IsBody({ req, lots, selectedLots, setSelectedLots, realLots, setRealLot
             // เลือกไว้แล้วแต่ภายหลังลดจำนวน/เอาลอตเก่าออก จนผิดกฎ — เตือนแดงไว้ (กดจ่ายจะไม่ผ่าน)
             const fifoBadSel = selList.filter(x => (parseFloat(x.qty) || 0) > 0 && olderLeft(avail.find(a => a.lotNo === x.lotNo)).length > 0);
             return React.createElement("div", { key: i, style: { background: C.sur2, border: "1px solid " + (lack > 0.001 || fifoBadSel.length ? C.err : C.brd), borderRadius: 8, padding: 12, marginBottom: 10 } },
+                ov && ov.lots && Object.keys(ov.lots).length > 0 && React.createElement("div", { style: { background: "rgba(210,153,34,.12)", border: "1px solid rgba(210,153,34,.5)", borderRadius: 7, padding: "7px 11px", fontSize: 12, fontWeight: 700, color: "#9a6700", marginBottom: 9, lineHeight: 1.5 } },
+                    "⚠️ ข้ามกฎ FIFO — Lot " + avail.filter(a => isOv(a)).map(a => a.lotNo).join(", ") + " · เหตุผล: " + ov.reason + " (จะบันทึกลงประวัติการแก้ไขตอนกดจ่าย) ",
+                    React.createElement("span", { onClick: () => setFifoOver && setFifoOver(s => { const n = { ...s }; delete n[ovKey]; return n; }),
+                        style: { color: C.err, cursor: "pointer", textDecoration: "underline", whiteSpace: "nowrap" } }, "✕ ยกเลิกการข้าม")),
                 fifoBadSel.length > 0 && React.createElement("div", { style: { background: "rgba(248,81,73,.1)", border: "1px solid rgba(248,81,73,.45)", borderRadius: 7, padding: "7px 11px", fontSize: 12, fontWeight: 700, color: C.err, marginBottom: 9 } },
                     "⛔ จ่ายข้ามเดือนไม่ได้ — Lot " + fifoBadSel.map(x => x.lotNo).join(", ") + " ใหม่กว่า แต่ลอตเดือนเก่ายังเหลือ · ให้เลือกลอตเดือนเก่าให้ครบก่อน"),
                 lack > 0.001 && React.createElement("div", { style: { background: "rgba(248,81,73,.1)", border: "1px solid rgba(248,81,73,.45)", borderRadius: 7, padding: "7px 11px", fontSize: 12, fontWeight: 700, color: C.err, marginBottom: 9 } },
@@ -6575,18 +6602,18 @@ function IsBody({ req, lots, selectedLots, setSelectedLots, realLots, setRealLot
                             const lockOld = isSel ? [] : olderLeft(lot);
                             const locked = lockOld.length > 0;
                             return React.createElement("div", { key: j, style: locked ? { opacity: .5 } : null,
-                                    title: locked ? "ต้องจ่ายลอตเดือน " + lotMonthLbl(lotMonthOf(lockOld[0].date)) + " ให้หมดก่อน (FIFO)" : undefined },
+                                    title: locked ? "ต้องจ่ายลอตเดือน " + lotMonthLbl(lotMonthOf(lockOld[0].date)) + " ให้หมดก่อน (FIFO) · ถ้าเป็นของคนละสเปค กดแล้วใส่เหตุผลเพื่อข้ามได้" : undefined },
                                 newDate && React.createElement("div", { style: { fontSize: 9, color: C.tx3, padding: "3px 0 2px", borderTop: j > 0 ? `1px solid ${C.brd}` : "none", marginTop: j > 0 ? 4 : 0 } },
                                     "\uD83D\uDCC5 ",
                                     lot.date || "ไม่ระบุ",
                                     " ",
                                     j === 0 && React.createElement("span", { style: { color: C.warn, fontWeight: 700 } }, "(\u0E40\u0E01\u0E48\u0E32\u0E2A\u0E38\u0E14 \u2014 FIFO)")),
                                 React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, padding: "7px 10px", background: isSel ? "rgba(9,105,218,.1)" : "rgba(255,255,255,.02)", border: `1px solid ${isSel ? "rgba(9,105,218,.5)" : C.brd}`, borderRadius: 6 } },
-                                    React.createElement("div", { onClick: () => pickLot(lot), style: { width: 16, height: 16, borderRadius: 3, border: `2px solid ${isSel ? C.acc : C.tx3}`, background: isSel ? C.acc : "transparent", flexShrink: 0, cursor: locked ? "not-allowed" : "pointer", display: "flex", alignItems: "center", justifyContent: "center" } }, isSel && React.createElement("span", { style: { color: "#fff", fontSize: 10, fontWeight: 700 } }, "\u2713")),
-                                    React.createElement("div", { onClick: () => pickLot(lot), style: { flex: 1, cursor: locked ? "not-allowed" : "pointer" } },
+                                    React.createElement("div", { onClick: () => pickLot(lot), style: { width: 16, height: 16, borderRadius: 3, border: `2px solid ${isSel ? C.acc : C.tx3}`, background: isSel ? C.acc : "transparent", flexShrink: 0, cursor: locked ? "help" : "pointer", display: "flex", alignItems: "center", justifyContent: "center" } }, isSel && React.createElement("span", { style: { color: "#fff", fontSize: 10, fontWeight: 700 } }, "\u2713")),
+                                    React.createElement("div", { onClick: () => pickLot(lot), style: { flex: 1, cursor: locked ? "help" : "pointer" } },
                                         React.createElement("span", { style: { fontFamily: "monospace", fontSize: 11, color: isSel ? C.acc : C.tx, fontWeight: isSel ? 700 : 400 } }, lot.lotNo),
-                                        locked && React.createElement("span", { style: { fontSize: 9, color: C.err, marginLeft: 6, fontWeight: 700, whiteSpace: "nowrap" } },
-                                            "\ud83d\udd12 \u0e43\u0e0a\u0e49\u0e25\u0e2d\u0e15\u0e40\u0e14\u0e37\u0e2d\u0e19 " + lotMonthLbl(lotMonthOf(lockOld[0].date)) + " \u0e43\u0e2b\u0e49\u0e2b\u0e21\u0e14\u0e01\u0e48\u0e2d\u0e19"),
+                                        locked && React.createElement("span", { style: { fontSize: 9, color: C.err, marginLeft: 6, fontWeight: 700, whiteSpace: "normal" } },
+                                            "\ud83d\udd12 \u0e43\u0e0a\u0e49\u0e25\u0e2d\u0e15\u0e40\u0e14\u0e37\u0e2d\u0e19 " + lotMonthLbl(lotMonthOf(lockOld[0].date)) + " \u0e43\u0e2b\u0e49\u0e2b\u0e21\u0e14\u0e01\u0e48\u0e2d\u0e19 · กดเพื่อข้ามพร้อมเหตุผล"),
                                         lot.po && React.createElement("span", { style: { fontSize: 9, color: C.tx3, marginLeft: 6 } },
                                             "PO:",
                                             lot.po),
@@ -8543,6 +8570,38 @@ function HistPage({ issueHist, setIssueHist, recvHist, setRecvHist, lots, setLot
                     [toMatId]: [...(ls[toMatId] || []), ...moving.map(l => ({ ...l, maker: movedMat.maker }))] };
             });
             if (logAudit) logAudit("สต๊อก", "ย้าย Material ของใบรับ", `Lot ${newLotNo} : ${oldR.name} → ${newName}`);
+            // ประวัติเบิก + ใบคืน/เคลม NG ของลอตนี้ต้องย้ายตามไปด้วย (Pradit 22/12/2026)
+            // เดิมย้ายแค่ลอต+ใบรับ -> ตัวใหม่ขึ้น "รับแล้วไม่เคยเบิก" ส่วนตัวเดิมมีของออกที่ไม่ใช่ของมัน ยอดลอต/สิ้นเดือนเพี้ยนทั้งคู่
+            // ย้ายเฉพาะเมื่อตัวเดิมไม่เหลือแถวลอตเลขเดียวกันแล้ว (ถ้ายังเหลือ = แยกไม่ได้ว่าใบเบิกไหนเป็นของแถวไหน -> แจ้งให้ตรวจ)
+            const _nl = normLot(oldLotNo);
+            const _stay = (lots[fromId] || []).filter(l => normLot(l.lotNo) === _nl && l._dbId !== targetLot._dbId).length;
+            const _ih = (issueHist || []).filter(h => h.name === oldR.name && normLot(h.lotNo) === _nl);
+            if (_stay > 0) {
+                if (_ih.length) toast("⚠️ ย้ายลอตแล้ว แต่ไม่ได้ย้ายประวัติเบิก " + _ih.length + " ใบ — ตัวเดิมยังมี Lot เลขเดียวกันอีก แจ้งผู้ดูแลให้ตรวจ", "err");
+            } else {
+                const _ids = _ih.map(h => h._dbId).filter(Boolean);
+                if (_ih.length && _ids.length !== _ih.length) toast("⚠️ ประวัติเบิกบางใบยังไม่มีรหัสในเครื่อง — กด Ctrl+Shift+R แล้วตรวจ Lot นี้อีกครั้ง", "err");
+                if (_ids.length) {
+                    const ihPatch = { material_name: newName, maker: newMaker };
+                    if (ISSUEHIST_HAS_TEMPER) ihPatch.temper = newTemper || null;
+                    const { error: ihErr } = await sb.from('sf_issuehist').update(ihPatch).in('id', _ids);
+                    if (ihErr) toast("❌ ย้ายประวัติเบิกไม่สำเร็จ: " + ihErr.message + " — แจ้งผู้ดูแล", "err");
+                    else {
+                        const _idSet = new Set(_ids);
+                        setIssueHist(h => h.map(x => _idSet.has(x._dbId) ? { ...x, name: newName, maker: newMaker, temper: newTemper || x.temper } : x));
+                        if (logAudit) logAudit("สต๊อก", "ย้ายประวัติเบิกตามลอต", `Lot ${oldLotNo} : ${_ids.length} ใบ (${_ih.map(h => h.reqId || "-").join(", ")}) · ${oldR.name} → ${newName}`);
+                    }
+                }
+                if (saveNgReturns && ngReturns) {
+                    let _ngT = false;
+                    const _ngUp = ngReturns.map(r => {
+                        if (!r || r.matId !== fromId || normLot(r.lotNo) !== _nl) return r;
+                        _ngT = true;
+                        return { ...r, matId: toMatId, name: movedMat.name, size: movedMat.size, maker: movedMat.maker, temper: movedMat.temper || "" };
+                    });
+                    if (_ngT) await saveNgReturns(_ngUp);
+                }
+            }
         }
         // 1.7) ราคา/หน่วย — ผูกกับ (material + เลข Lot) ถ้าเปลี่ยนอย่างใดอย่างหนึ่ง ราคาต้องย้ายตามไปด้วย
         // ไม่งั้นราคาจะค้างอยู่กับคีย์เก่าที่ไม่มีแล้ว = ราคาหาย (มูลค่าสต๊อกกลายเป็น 0)
